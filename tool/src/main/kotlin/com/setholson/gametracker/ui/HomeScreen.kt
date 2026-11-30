@@ -1,22 +1,17 @@
 package com.setholson.gametracker.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
@@ -37,7 +32,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
-import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -56,17 +50,13 @@ class HomeViewModel(
     private val _savedMoodSwings = MutableStateFlow<MoodSwingsState?>(null)
     val savedMoodSwings: StateFlow<MoodSwingsState?> = _savedMoodSwings.asStateFlow()
 
-    private val _savedScoreboards = MutableStateFlow<List<SavedScoreboardSession>>(emptyList())
-    val savedScoreboards: StateFlow<List<SavedScoreboardSession>> = _savedScoreboards.asStateFlow()
-
-    private val _cachedCardCount = MutableStateFlow(0)
-    val cachedCardCount: StateFlow<Int> = _cachedCardCount.asStateFlow()
+    private val _latestScoreboard = MutableStateFlow<SavedScoreboardSession?>(null)
+    val latestScoreboard: StateFlow<SavedScoreboardSession?> = _latestScoreboard.asStateFlow()
 
     private var appliedDefaultOledDark = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        // Pure-black AMOLED dark theme by default to maximize Light Phone III battery life
         if (!appliedDefaultOledDark) {
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
@@ -74,16 +64,10 @@ class HomeViewModel(
         viewModelScope.launch {
             _savedMtg.value = repository.loadMtgState()
             _savedMoodSwings.value = repository.loadMoodSwingsState()
-            _savedScoreboards.value = repository.listScoreboardSessions()
-            _cachedCardCount.value = repository.getRecentCachedCards().size
-        }
-    }
-
-    fun toggleTheme() {
-        if (LightThemeController.isDarkTheme) {
-            LightThemeController.setLightTheme()
-        } else {
-            LightThemeController.setDarkTheme()
+            val sessions = repository.listScoreboardSessions()
+            _latestScoreboard.value = sessions.firstOrNull { s ->
+                !s.isFinished && (s.rolls.isNotEmpty() || s.state.players.any { it.score != 0 })
+            }
         }
     }
 }
@@ -129,12 +113,20 @@ class HomeScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val savedMtg by viewModel.savedMtg.collectAsState()
         val savedMoodSwings by viewModel.savedMoodSwings.collectAsState()
-        val savedScoreboards by viewModel.savedScoreboards.collectAsState()
-        val cachedCardCount by viewModel.cachedCardCount.collectAsState()
+        val latestScoreboard by viewModel.latestScoreboard.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
-        val isDark = LightThemeController.isDarkTheme
+
+        val activeMtg = savedMtg?.takeIf { m ->
+            m.players.any { it.life != m.startingLife }
+        }
+        val activeMoodSwings = savedMoodSwings?.takeIf { ms ->
+            ms.winnerId == null && (ms.roundNumber > 1 || ms.players.any { it.currentRoundScore > 0 })
+        }
 
         LightTheme(colors = themeColors) {
+            val content = LightThemeTokens.colors.content
+            val sidePad = 1.5f.gridUnitsAsDp()
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -151,229 +143,147 @@ class HomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(start = 1.5f.gridUnitsAsDp()),
+                            .padding(start = sidePad),
                     ) {
-                        val rightPad = 1.5f.gridUnitsAsDp()
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // MAGIC: THE GATHERING Section
-                        LightText(
-                            text = "MAGIC: THE GATHERING",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(end = rightPad, bottom = 6.dp),
-                        )
-
-                        // Resume ongoing match if active (with player names for easy pickup!)
-                        savedMtg?.let { active ->
-                            val lifeSummary = active.players.joinToString(" • ") { p ->
-                                val short = p.name.take(8)
-                                "$short ${p.life}"
+                        // Active Resume shortcut if a non-MTG game is mid-session (MTG itself already resumes on tap)
+                        if (latestScoreboard != null) {
+                            val sess = latestScoreboard!!
+                            val summary = sess.state.players.joinToString(" · ") { "${it.name.take(7)} ${it.score}" }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad, top = 6.dp, bottom = 12.dp)
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            ScoreboardScreen(act, initialSessionId = sess.id)
+                                        })
+                                    },
+                            ) {
+                                LightText(
+                                    text = "CONTINUE",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(bottom = 2.dp),
+                                )
+                                LightText(
+                                    text = sess.gameName,
+                                    variant = LightTextVariant.Subheading,
+                                )
+                                LightText(
+                                    text = summary,
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
                             }
-                            HomeActionRow(
-                                title = "Resume ${active.playerCount}P Match",
-                                subtitle = lifeSummary,
-                                badge = "Active",
-                                onClick = {
-                                    navigateTo(screenFactory = { act ->
-                                        MtgTrackerScreen(act, presetPlayers = null, presetLife = null)
-                                    })
-                                },
-                                modifier = Modifier.padding(end = rightPad),
-                            )
                             HorizontalDivider(
                                 thickness = 0.5.dp,
-                                color = LightThemeTokens.colors.content.copy(alpha = 0.18f),
-                                modifier = Modifier.padding(end = rightPad),
+                                color = content.copy(alpha = 0.2f),
+                                modifier = Modifier.padding(end = sidePad),
+                            )
+                        } else if (activeMoodSwings != null) {
+                            val summary = activeMoodSwings.players.joinToString(" · ") {
+                                "${it.name.take(8)} ${it.roundWins}W"
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad, top = 6.dp, bottom = 12.dp)
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+                                    },
+                            ) {
+                                LightText(
+                                    text = "CONTINUE · R${activeMoodSwings.roundNumber}",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(bottom = 2.dp),
+                                )
+                                LightText(
+                                    text = "Mood Swings",
+                                    variant = LightTextVariant.Subheading,
+                                )
+                                LightText(
+                                    text = summary,
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            }
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = content.copy(alpha = 0.2f),
+                                modifier = Modifier.padding(end = sidePad),
                             )
                         }
 
-                        HomeActionRow(
-                            title = "2-Player Life Counter",
-                            subtitle = "Standard / Modern / Draft • 20 life",
+                        // 1. Magic
+                        val magicSubtitle = activeMtg?.let { m ->
+                            m.players.joinToString(" · ") { "${it.name.take(7)} ${it.life}" }
+                        } ?: "Life counter · 2–6 players"
+                        HubRow(
+                            title = "Magic",
+                            subtitle = magicSubtitle,
+                            badge = activeMtg?.let { "${it.playerCount}P" },
                             onClick = {
                                 navigateTo(screenFactory = { act ->
-                                    MtgTrackerScreen(act, presetPlayers = 2, presetLife = 20)
+                                    MtgTrackerScreen(act, presetPlayers = null, presetLife = null)
                                 })
                             },
-                            modifier = Modifier.padding(end = rightPad),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        HomeActionRow(
-                            title = "4-Player Commander",
-                            subtitle = "40 life • Supports 2–6 players in Options",
+                        // 2. Other Games (Mood Swings, Catan, Nertz, Ticket to Ride, Yahtzee, etc.)
+                        HubRow(
+                            title = "Other Games",
+                            subtitle = "Mood Swings, Catan, Nertz & more",
                             onClick = {
-                                navigateTo(screenFactory = { act ->
-                                    MtgTrackerScreen(act, presetPlayers = 4, presetLife = 40)
-                                })
+                                navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
                             },
-                            modifier = Modifier.padding(end = rightPad),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        HomeActionRow(
-                            title = "Card & Rulings Lookup",
-                            subtitle = if (cachedCardCount > 0) {
-                                "Oracle text, 2-card interactions & offline guide ($cachedCardCount cached)"
-                            } else {
-                                "Official rulings, 2-card interactions & offline rules guide"
-                            },
-                            onClick = {
-                                navigateTo(screenFactory = { act -> MtgRulingsScreen(act) })
-                            },
-                            modifier = Modifier.padding(end = rightPad),
-                        )
-
-                        Spacer(modifier = Modifier.height(18.dp))
-
-                        // OTHER TABLETOP GAMES Section
-                        LightText(
-                            text = "OTHER GAMES & TOOLS",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(end = rightPad, bottom = 6.dp),
-                        )
-
-                        val activeMoodSwings = savedMoodSwings?.takeIf { ms ->
-                            ms.winnerId == null && (ms.roundNumber > 1 || ms.players.any { it.currentRoundScore > 0 })
-                        }
-                        HomeActionRow(
-                            title = "Mood Swings",
-                            subtitle = if (activeMoodSwings != null) {
-                                activeMoodSwings.players.joinToString(" • ") { p ->
-                                    "${p.name.take(8)} ${p.roundWins}W"
-                                }
-                            } else {
-                                "2–4P or 2v2 • First to 3 rounds, tiebreaks & Hurt Feelings"
-                            },
-                            badge = activeMoodSwings?.let { "R${it.roundNumber}" },
-                            onClick = {
-                                navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
-                            },
-                            modifier = Modifier.padding(end = rightPad),
-                        )
-
-                        val latestScoreboard = savedScoreboards.firstOrNull()
-                        val savedSbBadge = when {
-                            savedScoreboards.size > 1 -> "${savedScoreboards.size} saved"
-                            latestScoreboard != null && !latestScoreboard.isFinished &&
-                                (latestScoreboard.rolls.isNotEmpty() || latestScoreboard.state.players.any { it.score != 0 }) -> "Resume"
-                            else -> null
-                        }
-                        HomeActionRow(
-                            title = "Scoreboard (2–8 Players)",
-                            subtitle = if (latestScoreboard != null) {
-                                "${latestScoreboard.gameName} • Dice, awards, saved games & roll stats"
-                            } else {
-                                "Catan, Nertz, Ticket to Ride, Yahtzee, Uno, Skyjo & more"
-                            },
-                            badge = savedSbBadge,
-                            onClick = {
-                                navigateTo(screenFactory = { act -> ScoreboardScreen(act) })
-                            },
-                            modifier = Modifier.padding(end = rightPad),
-                        )
-
-                        HomeActionRow(
-                            title = "Chess & Turn Clock",
-                            subtitle = "2-player tabletop tap timer with increment",
+                        // 3. Chess Clock
+                        HubRow(
+                            title = "Chess Clock",
+                            subtitle = "2-player tap timer",
                             onClick = {
                                 navigateTo(screenFactory = { act -> ChessClockScreen(act) })
                             },
-                            modifier = Modifier.padding(end = rightPad),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        HomeActionRow(
-                            title = "Dice, Coin & First Player",
-                            subtitle = "Coin flip, D4–D20, 2D6 & random turn order",
+                        // 4. More (MTG Rulings, Dice & Coin, Roll Stats History, Theme)
+                        HubRow(
+                            title = "More",
+                            subtitle = "Rulings · Dice · Stats · Display",
                             onClick = {
-                                navigateTo(screenFactory = { act -> DiceCoinScreen(act) })
+                                navigateTo(screenFactory = { act -> MoreToolsScreen(act) })
                             },
-                            modifier = Modifier.padding(end = rightPad),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
                         Spacer(modifier = Modifier.height(16.dp))
-
-                        // Battery-conscious OLED Theme Toggle
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = rightPad, top = 4.dp, bottom = 18.dp)
-                                .lightClickable { viewModel.toggleTheme() },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                LightText(
-                                    text = if (isDark) "Display: OLED Dark (Battery Saver)" else "Display: Light Mode",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .border(
-                                        width = 1.dp,
-                                        color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
-                                        shape = RoundedCornerShape(4.dp),
-                                    )
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
-                                LightText(
-                                    text = if (isDark) "Light" else "Dark",
-                                    variant = LightTextVariant.Detail,
-                                )
-                            }
-                        }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun HomeActionRow(
-    title: String,
-    subtitle: String,
-    badge: String? = null,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .lightClickable(onClick = onClick)
-            .padding(vertical = 9.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LightText(
-                text = title,
-                variant = LightTextVariant.Subheading,
-                modifier = Modifier.weight(1f),
-            )
-            if (badge != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .border(
-                            width = 1.dp,
-                            color = LightThemeTokens.colors.content.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(4.dp),
-                        )
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                ) {
-                    LightText(text = badge, variant = LightTextVariant.Detail)
-                }
-            }
-        }
-        LightText(
-            text = subtitle,
-            variant = LightTextVariant.Detail,
-            lighten = true,
-            modifier = Modifier.padding(top = 2.dp),
-        )
     }
 }

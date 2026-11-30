@@ -187,11 +187,12 @@ internal fun ScoreboardDiceOverlay(
     onUndoLastRoll: () -> Unit,
     onOpenStats: () -> Unit,
     onDismiss: () -> Unit,
+    initialManualMode: Boolean = false,
 ) {
     val bg = LightThemeTokens.colors.background
     val content = LightThemeTokens.colors.content
     val dice = state.diceConfig
-    var manualMode by remember { mutableStateOf(false) }
+    var manualMode by remember(initialManualMode) { mutableStateOf(initialManualMode) }
     var showDiceConfig by remember { mutableStateOf(false) }
     var manualSum by remember(dice) {
         mutableIntStateOf(((dice.minSum + dice.maxSum) / 2).coerceIn(dice.minSum, dice.maxSum))

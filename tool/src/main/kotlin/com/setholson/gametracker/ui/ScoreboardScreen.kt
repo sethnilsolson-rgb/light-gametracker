@@ -4,7 +4,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -27,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,6 +80,7 @@ enum class ScoreboardOverlay {
     TABLE_MENU,
     AWARDS,
     DICE,
+    DICE_MANUAL,
     GAMES,
     STATS,
     STATS_COMBINE,
@@ -88,10 +88,14 @@ enum class ScoreboardOverlay {
 
 class ScoreboardViewModel(
     private val repository: GameRepository,
+    private val initialPreset: ScoreboardPreset? = null,
+    private val initialSessionId: String? = null,
     initialOverlay: ScoreboardOverlay = ScoreboardOverlay.NONE,
 ) : LightViewModel<Unit>() {
 
-    private val _session = MutableStateFlow(createFreshSession(ScoreboardPreset.FREE, isTableView = false))
+    private val _session = MutableStateFlow(
+        createFreshSession(initialPreset ?: ScoreboardPreset.FREE, isTableView = false),
+    )
     val session: StateFlow<SavedScoreboardSession> = _session.asStateFlow()
 
     private val _savedSessions = MutableStateFlow<List<SavedScoreboardSession>>(emptyList())
@@ -115,6 +119,31 @@ class ScoreboardViewModel(
     init {
         viewModelScope.launch {
             val all = repository.listScoreboardSessions()
+            _savedSessions.value = all
+
+            when {
+                initialSessionId != null -> {
+                    val target = all.firstOrNull { it.id == initialSessionId }
+                    if (target != null) {
+                        _session.value = target
+                        _selectedRollerId.value = target.state.players.firstOrNull()?.id
+                        repository.setActiveScoreboardSessionId(target.id)
+                        return@launch
+                    }
+                }
+                initialPreset != null -> {
+                    val lastNames = all.firstOrNull()?.state?.players?.map { it.name }.orEmpty()
+                    val fresh = createFreshSession(
+                        preset = initialPreset,
+                        isTableView = false,
+                        existingNames = lastNames,
+                    )
+                    persistSession(fresh)
+                    _selectedRollerId.value = fresh.state.players.firstOrNull()?.id
+                    return@launch
+                }
+            }
+
             val activeId = repository.getActiveScoreboardSessionId()
             val restored = activeId?.let { id -> all.firstOrNull { it.id == id } }
                 ?: all.firstOrNull()
@@ -145,11 +174,7 @@ class ScoreboardViewModel(
                     repository.saveScoreboardSession(restored)
                     repository.setActiveScoreboardSessionId(restored.id)
                     _savedSessions.value = listOf(restored) + all
-                } else {
-                    _savedSessions.value = all
                 }
-            } else {
-                _savedSessions.value = all
             }
         }
     }
@@ -238,7 +263,6 @@ class ScoreboardViewModel(
         val cur = _session.value
         val hasProgress = cur.rolls.isNotEmpty() || cur.state.players.any { it.score != 0 }
         if (hasProgress) {
-            // Preserve the current in-progress game as its own saved session and start fresh!
             startNewGame(preset)
         } else {
             val fresh = createFreshSession(
@@ -373,6 +397,13 @@ class ScoreboardViewModel(
         _selectedRollerId.value = playerId
     }
 
+    fun cycleRoller() {
+        val players = _session.value.state.players
+        if (players.size <= 1) return
+        val idx = players.indexOfFirst { it.id == _selectedRollerId.value }
+        _selectedRollerId.value = players[(idx + 1).coerceAtLeast(0) % players.size].id
+    }
+
     fun toggleAutoAdvanceRoller() {
         _autoAdvanceRoller.value = !_autoAdvanceRoller.value
     }
@@ -465,7 +496,6 @@ class ScoreboardViewModel(
                             if (p.id == action.playerId) p.copy(name = newName) else p
                         },
                     )
-                    // Keep roll history player labels in sync when renaming mid-game
                     val nextRolls = if (oldName != null) {
                         cur.rolls.map { r ->
                             if (r.playerId == action.playerId) r.copy(playerName = newName) else r
@@ -494,7 +524,9 @@ class ScoreboardViewModel(
 
 class ScoreboardScreen(
     private val sealedActivity: SealedLightActivity,
-    private val initialOpenGames: Boolean = false,
+    private val initialPreset: ScoreboardPreset? = null,
+    private val initialSessionId: String? = null,
+    private val initialOverlay: ScoreboardOverlay = ScoreboardOverlay.NONE,
 ) : LightScreen<Unit, ScoreboardViewModel>(sealedActivity) {
 
     private val repository = GameRepository.getInstance {
@@ -513,7 +545,9 @@ class ScoreboardScreen(
 
     override fun createViewModel() = ScoreboardViewModel(
         repository = repository,
-        initialOverlay = if (initialOpenGames) ScoreboardOverlay.GAMES else ScoreboardOverlay.NONE,
+        initialPreset = initialPreset,
+        initialSessionId = initialSessionId,
+        initialOverlay = initialOverlay,
     )
 
     override fun willShow() {
@@ -545,8 +579,11 @@ class ScoreboardScreen(
 
         val state = session.state
         val rolls = session.rolls
+        val latestRoll = rolls.lastOrNull()
         val activePreset = remember(state.gameName) { ScoreboardPreset.forGameName(state.gameName) }
         val availableBonuses = activePreset.bonuses
+
+        var showQuickLogStrip by remember { mutableStateOf(false) }
 
         val textFieldState = rememberTextFieldState("")
         val keyboardOptionsFlow = rememberKeyboardOptions()
@@ -571,10 +608,14 @@ class ScoreboardScreen(
                 state.players.any { it.score >= target }
             } ?: false
 
-            fun badgesForPlayer(playerId: Int): List<String> =
-                availableBonuses.filter { bonus ->
-                    playerId in state.activeBonuses[bonus.id].orEmpty()
-                }.map { it.shortBadge }
+            val winnerPlayer = if (targetReached && leaderScore != null) {
+                state.players.firstOrNull { it.score == leaderScore }
+            } else {
+                null
+            }
+
+            val currentRoller = state.players.firstOrNull { it.id == selectedRollerId }
+                ?: state.players.firstOrNull()
 
             Box(
                 modifier = Modifier
@@ -586,6 +627,7 @@ class ScoreboardScreen(
                                 when {
                                     nertzPlayerId != null -> viewModel.openNertzCalc(null)
                                     overlay != ScoreboardOverlay.NONE -> viewModel.setOverlay(ScoreboardOverlay.NONE)
+                                    showQuickLogStrip -> showQuickLogStrip = false
                                     else -> goBack()
                                 }
                             }
@@ -644,7 +686,8 @@ class ScoreboardScreen(
                                 ScoreboardTableZone(
                                     player = player,
                                     badge = badge,
-                                    bonusBadges = badgesForPlayer(player.id),
+                                    availableBonuses = availableBonuses,
+                                    activeBonuses = state.activeBonuses,
                                     isNertz = isNertzMode,
                                     compact = compact,
                                     extraCompact = extraCompact,
@@ -652,6 +695,10 @@ class ScoreboardScreen(
                                     onAdjust = { d ->
                                         runCatching { sealedActivity.vibrator.click() }
                                         viewModel.adjustScore(player.id, d)
+                                    },
+                                    onToggleBonus = { bonus ->
+                                        runCatching { sealedActivity.vibrator.click() }
+                                        viewModel.toggleBonus(bonus, player.id)
                                     },
                                     onCustomOrNertz = {
                                         if (isNertzMode) {
@@ -676,13 +723,13 @@ class ScoreboardScreen(
                             }
                         }
 
-                        // Slim Center Strip: Back | Game Menu | List (clean, zero triangles)
+                        // Slim Center Strip: Back | Direct 1-Tap Roll + Readout | Menu | List
                         Column(modifier = Modifier.fillMaxWidth()) {
                             HorizontalDivider(thickness = 1.dp, color = dividerColor)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(38.dp)
+                                    .height(40.dp)
                                     .background(bg)
                                     .padding(horizontal = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -691,31 +738,71 @@ class ScoreboardScreen(
                                 Box(
                                     modifier = Modifier
                                         .lightClickable { goBack() }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
                                 ) {
                                     LightText(text = "←", variant = LightTextVariant.Detail)
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                                        .lightClickable { viewModel.setOverlay(ScoreboardOverlay.TABLE_MENU) }
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(
-                                        text = "${state.gameName} • Menu",
-                                        fontSize = 11.sp,
-                                        color = content,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    // Direct 1-tap dice roll right on the center strip!
+                                    Box(
+                                        modifier = Modifier
+                                            .background(content, RoundedCornerShape(4.dp))
+                                            .lightClickable {
+                                                runCatching { sealedActivity.vibrator.click() }
+                                                viewModel.rollVirtualDice()
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Roll ${state.diceConfig.label}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = bg,
+                                        )
+                                    }
+
+                                    // Latest roll badge (tap for manual physical log / stats)
+                                    if (latestRoll != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                .lightClickable { viewModel.setOverlay(ScoreboardOverlay.DICE) }
+                                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "${latestRoll.total}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = content,
+                                            )
+                                        }
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                            .lightClickable { viewModel.setOverlay(ScoreboardOverlay.TABLE_MENU) }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Menu",
+                                            fontSize = 11.sp,
+                                            color = content,
+                                        )
+                                    }
                                 }
+
                                 Box(
                                     modifier = Modifier
                                         .lightClickable {
                                             runCatching { sealedActivity.vibrator.click() }
                                             viewModel.toggleViewMode()
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
                                 ) {
                                     LightText(text = "List", variant = LightTextVariant.Detail)
                                 }
@@ -747,7 +834,8 @@ class ScoreboardScreen(
                                 ScoreboardTableZone(
                                     player = player,
                                     badge = badge,
-                                    bonusBadges = badgesForPlayer(player.id),
+                                    availableBonuses = availableBonuses,
+                                    activeBonuses = state.activeBonuses,
                                     isNertz = isNertzMode,
                                     compact = compact,
                                     extraCompact = extraCompact,
@@ -755,6 +843,10 @@ class ScoreboardScreen(
                                     onAdjust = { d ->
                                         runCatching { sealedActivity.vibrator.click() }
                                         viewModel.adjustScore(player.id, d)
+                                    },
+                                    onToggleBonus = { bonus ->
+                                        runCatching { sealedActivity.vibrator.click() }
+                                        viewModel.toggleBonus(bonus, player.id)
                                     },
                                     onCustomOrNertz = {
                                         if (isNertzMode) {
@@ -788,7 +880,7 @@ class ScoreboardScreen(
                             .padding(top = 6.dp, end = 8.dp),
                     )
                 } else {
-                    // Single-Scorekeeper Upright List Mode
+                    // Clean Single-Scorekeeper Upright List Mode
                     Column(modifier = Modifier.fillMaxSize()) {
                         BatteryTopBar(
                             isForeground = isForeground,
@@ -796,76 +888,73 @@ class ScoreboardScreen(
                                 icon = LightIcons.BACK,
                                 onClick = { goBack() },
                             ),
-                            center = LightTopBarCenter.Text("Scoreboard"),
+                            center = LightTopBarCenter.Text(state.gameName),
                             rightButton = LightBarButton.Text(
-                                text = "Table",
+                                text = "Menu",
                                 onClick = {
                                     runCatching { sealedActivity.vibrator.click() }
-                                    viewModel.toggleViewMode()
+                                    viewModel.setOverlay(ScoreboardOverlay.TABLE_MENU)
                                 },
                             ),
                             modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                         )
 
-                        // Preset Game Chips
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = sidePad, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            ScoreboardPreset.entries.forEach { preset ->
-                                val selected = state.gameName == preset.label
-                                Box(
-                                    modifier = Modifier
-                                        .background(
-                                            if (selected) content else bg,
-                                            RoundedCornerShape(5.dp),
-                                        )
-                                        .border(
-                                            width = 1.dp,
-                                            color = content.copy(alpha = if (selected) 1f else 0.45f),
-                                            shape = RoundedCornerShape(5.dp),
-                                        )
-                                        .lightClickable {
-                                            runCatching { sealedActivity.vibrator.click() }
-                                            viewModel.applyPreset(preset)
+                        // Automatic End-of-Game Victory + Roll Stats Banner when Goal Reached
+                        if (winnerPlayer != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = sidePad, vertical = 4.dp)
+                                    .background(content, RoundedCornerShape(5.dp))
+                                    .lightClickable {
+                                        if (rolls.isNotEmpty()) {
+                                            viewModel.finishCurrentGameAndShowStats()
+                                        } else {
+                                            viewModel.resetScores()
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                ) {
-                                    Text(
-                                        text = preset.label,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) bg else content,
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${winnerPlayer.name} wins!",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                                Text(
+                                    text = if (rolls.isNotEmpty()) "Roll Stats (${rolls.size}) →" else "New Game →",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = bg,
+                                )
+                            }
+                        } else {
+                            // Subtle 1-line rule info + auto stats link when rolls exist
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = sidePad, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val ruleSummary = buildString {
+                                    state.targetScore?.let { append("Goal $it") }
+                                        ?: append(if (state.lowestWins) "Lowest wins" else "Highest wins")
+                                    if (state.targetScore != null && state.lowestWins) append(" · Low wins")
+                                    if (isNertzMode) append(" · +1 / −2")
+                                }
+                                LightText(text = ruleSummary, variant = LightTextVariant.Detail, lighten = true)
+                                if (rolls.isNotEmpty()) {
+                                    LightText(
+                                        text = "${rolls.size} rolls · Stats →",
+                                        variant = LightTextVariant.Detail,
+                                        modifier = Modifier.lightClickable {
+                                            viewModel.setOverlay(ScoreboardOverlay.STATS)
+                                        },
                                     )
                                 }
-                            }
-                        }
-
-                        // Game info strip + subtle End-of-Game Roll Stats prompt when goal reached
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = sidePad, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val ruleSummary = buildString {
-                                append(if (state.lowestWins) "Lowest wins" else "Highest wins")
-                                state.targetScore?.let { append(" • Goal: $it") }
-                                if (isNertzMode) append(" • +1 / −2")
-                            }
-                            LightText(text = ruleSummary, variant = LightTextVariant.Detail, lighten = true)
-                            if (targetReached && rolls.isNotEmpty()) {
-                                LightText(
-                                    text = "View Stats →",
-                                    variant = LightTextVariant.Detail,
-                                    modifier = Modifier.lightClickable {
-                                        viewModel.finishCurrentGameAndShowStats()
-                                    },
-                                )
                             }
                         }
 
@@ -884,7 +973,6 @@ class ScoreboardScreen(
                                     isLead -> "LEAD"
                                     else -> null
                                 }
-                                val heldBonuses = badgesForPlayer(player.id)
 
                                 Column(
                                     modifier = Modifier
@@ -895,7 +983,7 @@ class ScoreboardScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Column(
+                                        Row(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .lightClickable {
@@ -904,48 +992,25 @@ class ScoreboardScreen(
                                                         ScoreboardEditAction.RenamePlayer(player.id, player.name),
                                                     )
                                                 },
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                LightText(
-                                                    text = player.name,
-                                                    variant = LightTextVariant.Subheading,
-                                                )
-                                                if (statusBadge != null) {
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .background(content, RoundedCornerShape(3.dp))
-                                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = statusBadge,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = bg,
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            if (heldBonuses.isNotEmpty()) {
-                                                Spacer(modifier = Modifier.height(3.dp))
-                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                    heldBonuses.forEach { bText ->
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .border(
-                                                                    1.dp,
-                                                                    content.copy(alpha = 0.6f),
-                                                                    RoundedCornerShape(3.dp),
-                                                                )
-                                                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                                                        ) {
-                                                            Text(
-                                                                text = bText,
-                                                                fontSize = 9.sp,
-                                                                color = content,
-                                                            )
-                                                        }
-                                                    }
+                                            LightText(
+                                                text = player.name,
+                                                variant = LightTextVariant.Subheading,
+                                            )
+                                            if (statusBadge != null) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(content, RoundedCornerShape(3.dp))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                ) {
+                                                    Text(
+                                                        text = statusBadge,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = bg,
+                                                    )
                                                 }
                                             }
                                         }
@@ -966,6 +1031,43 @@ class ScoreboardScreen(
                                             fontWeight = FontWeight.Medium,
                                             color = content,
                                         )
+                                    }
+
+                                    // Direct 1-Tap Extra Points / Awards right on each player card!
+                                    if (availableBonuses.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(5.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            availableBonuses.forEach { bonus ->
+                                                val held = player.id in state.activeBonuses[bonus.id].orEmpty()
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (held) content else bg,
+                                                            RoundedCornerShape(4.dp),
+                                                        )
+                                                        .border(
+                                                            width = 1.dp,
+                                                            color = content.copy(alpha = if (held) 1f else 0.4f),
+                                                            shape = RoundedCornerShape(4.dp),
+                                                        )
+                                                        .lightClickable {
+                                                            runCatching { sealedActivity.vibrator.click() }
+                                                            viewModel.toggleBonus(bonus, player.id)
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = if (held) "${bonus.shortBadge} ✓" else bonus.shortBadge,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (held) FontWeight.Bold else FontWeight.Normal,
+                                                        color = if (held) bg else content.copy(alpha = 0.85f),
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
 
                                     Spacer(modifier = Modifier.height(6.dp))
@@ -1027,53 +1129,191 @@ class ScoreboardScreen(
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
-                            LightText(
-                                text = "Tap a player name to rename • Tap ±N for custom points.",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 12.dp),
-                            )
                         }
 
-                        // Tucked Minimalist Utility Strip (hidden away inside clean overlays until tapped)
-                        HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.22f))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = sidePad, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            ScoreStepBtn("Dice (${state.diceConfig.label})", Modifier.weight(1.1f)) {
-                                viewModel.setOverlay(ScoreboardOverlay.DICE)
-                            }
-                            if (availableBonuses.isNotEmpty()) {
-                                ScoreStepBtn("Awards", Modifier.weight(0.95f)) {
-                                    viewModel.setOverlay(ScoreboardOverlay.AWARDS)
+                        // Optional Quick Inline Physical Roll Strip (expands above Dice Bar on +Log tap)
+                        val dice = state.diceConfig
+                        val quickSpan = dice.maxSum - dice.minSum + 1
+                        if (showQuickLogStrip && quickSpan <= 14) {
+                            HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.22f))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(bg)
+                                    .padding(horizontal = sidePad, vertical = 6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    LightText(
+                                        text = "LOG PHYSICAL (${currentRoller?.name?.take(10) ?: "Roll"})",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.lightClickable { viewModel.cycleRoller() },
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (rolls.isNotEmpty()) {
+                                            LightText(
+                                                text = "Undo",
+                                                variant = LightTextVariant.Detail,
+                                                lighten = true,
+                                                modifier = Modifier.lightClickable {
+                                                    runCatching { sealedActivity.vibrator.click() }
+                                                    viewModel.undoLastRoll()
+                                                },
+                                            )
+                                        }
+                                        LightText(
+                                            text = "Close",
+                                            variant = LightTextVariant.Detail,
+                                            modifier = Modifier.lightClickable { showQuickLogStrip = false },
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                val vals = (dice.minSum..dice.maxSum).toList()
+                                val perRow = if (vals.size <= 6) vals.size else 6
+                                vals.chunked(perRow).forEach { rowVals ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        rowVals.forEach { v ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .border(
+                                                        width = if (dice.diceCount == 2 && dice.sides == 6 && v == 7) 1.5.dp else 1.dp,
+                                                        color = content.copy(alpha = 0.55f),
+                                                        shape = RoundedCornerShape(4.dp),
+                                                    )
+                                                    .lightClickable {
+                                                        runCatching { sealedActivity.vibrator.click() }
+                                                        viewModel.logManualRoll(v)
+                                                    }
+                                                    .padding(vertical = 7.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = "$v",
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = content,
+                                                )
+                                            }
+                                        }
+                                        repeat(perRow - rowVals.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
                                 }
                             }
-                            ScoreStepBtn(
-                                if (rolls.isEmpty()) "Stats" else "Stats (${rolls.size})",
-                                Modifier.weight(1f),
-                            ) {
-                                viewModel.setOverlay(ScoreboardOverlay.STATS)
-                            }
-                            ScoreStepBtn("Games", Modifier.weight(0.9f)) {
-                                viewModel.setOverlay(ScoreboardOverlay.GAMES)
-                            }
                         }
 
-                        // Bottom controls bar
+                        // Single Clean Inline Dice Bar (1 tap to roll, auto-logged to stats, zero menu needed!)
+                        HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.28f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = sidePad, end = sidePad, bottom = 8.dp),
+                                .padding(horizontal = sidePad, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            ScoreStepBtn("+ Player", Modifier.weight(1f)) { viewModel.addPlayer() }
-                            ScoreStepBtn("− Player", Modifier.weight(1f)) { viewModel.removeLastPlayer() }
-                            ScoreStepBtn("Reset", Modifier.weight(1f)) {
-                                runCatching { sealedActivity.vibrator.click() }
-                                viewModel.resetScores()
+                            Box(
+                                modifier = Modifier
+                                    .background(content, RoundedCornerShape(5.dp))
+                                    .lightClickable {
+                                        runCatching { sealedActivity.vibrator.click() }
+                                        viewModel.rollVirtualDice()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Roll ${dice.label}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                            }
+
+                            // Live last-roll readout (tap to open Dice config / history / undo)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .lightClickable { viewModel.setOverlay(ScoreboardOverlay.DICE) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                if (latestRoll != null) {
+                                    val diceBreakdown = if (latestRoll.diceValues.isNotEmpty()) {
+                                        " (${latestRoll.diceValues.joinToString("+")})"
+                                    } else {
+                                        " (phys)"
+                                    }
+                                    Text(
+                                        text = "${latestRoll.total}$diceBreakdown",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = content,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val meta = buildString {
+                                        if (latestRoll.playerName.isNotBlank()) append(latestRoll.playerName.take(10))
+                                        if (currentRoller != null && state.players.size > 1) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("Next: ${currentRoller.name.take(8)}")
+                                        }
+                                    }
+                                    if (meta.isNotBlank()) {
+                                        LightText(
+                                            text = meta,
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    LightText(
+                                        text = "Next: ${currentRoller?.name?.take(12) ?: "Player 1"}",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        maxLines = 1,
+                                    )
+                                    LightText(
+                                        text = "Auto-logs to stats",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .background(if (showQuickLogStrip) content else bg, RoundedCornerShape(5.dp))
+                                    .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                    .lightClickable {
+                                        runCatching { sealedActivity.vibrator.click() }
+                                        if (quickSpan <= 14) {
+                                            showQuickLogStrip = !showQuickLogStrip
+                                        } else {
+                                            viewModel.setOverlay(ScoreboardOverlay.DICE_MANUAL)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+Log",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (showQuickLogStrip) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (showQuickLogStrip) bg else content,
+                                )
                             }
                         }
                     }
@@ -1084,9 +1324,8 @@ class ScoreboardScreen(
                     ScoreboardOverlay.NONE -> Unit
 
                     ScoreboardOverlay.TABLE_MENU -> {
-                        ScoreboardTableMenuOverlay(
+                        ScoreboardGameMenuOverlay(
                             state = state,
-                            hasBonuses = availableBonuses.isNotEmpty(),
                             rollCount = rolls.size,
                             onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
                             onSelectPreset = { p ->
@@ -1094,7 +1333,6 @@ class ScoreboardScreen(
                                 viewModel.applyPreset(p)
                             },
                             onOpenDice = { viewModel.setOverlay(ScoreboardOverlay.DICE) },
-                            onOpenAwards = { viewModel.setOverlay(ScoreboardOverlay.AWARDS) },
                             onOpenStats = { viewModel.setOverlay(ScoreboardOverlay.STATS) },
                             onOpenGames = { viewModel.setOverlay(ScoreboardOverlay.GAMES) },
                             onAddPlayer = {
@@ -1109,7 +1347,7 @@ class ScoreboardScreen(
                                 runCatching { sealedActivity.vibrator.click() }
                                 viewModel.resetScores()
                             },
-                            onSwitchToList = { viewModel.toggleViewMode() },
+                            onToggleViewMode = { viewModel.toggleViewMode() },
                         )
                     }
 
@@ -1125,7 +1363,7 @@ class ScoreboardScreen(
                         )
                     }
 
-                    ScoreboardOverlay.DICE -> {
+                    ScoreboardOverlay.DICE, ScoreboardOverlay.DICE_MANUAL -> {
                         ScoreboardDiceOverlay(
                             state = state,
                             rolls = rolls,
@@ -1148,6 +1386,7 @@ class ScoreboardScreen(
                             },
                             onOpenStats = { viewModel.setOverlay(ScoreboardOverlay.STATS) },
                             onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                            initialManualMode = overlay == ScoreboardOverlay.DICE_MANUAL,
                         )
                     }
 
@@ -1213,12 +1452,14 @@ class ScoreboardScreen(
 private fun ScoreboardTableZone(
     player: ScorePlayer,
     badge: String?,
-    bonusBadges: List<String>,
+    availableBonuses: List<ScoreboardBonusDef>,
+    activeBonuses: Map<String, List<Int>>,
     isNertz: Boolean,
     compact: Boolean,
     extraCompact: Boolean,
     rotated: Boolean,
     onAdjust: (Int) -> Unit,
+    onToggleBonus: (ScoreboardBonusDef) -> Unit,
     onCustomOrNertz: () -> Unit,
     onRename: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1275,116 +1516,126 @@ private fun ScoreboardTableZone(
             }
         }
 
-        // Top strip: Name + LEAD/WIN badge + last delta + subtle bonus pills
-        Column(
+        // Top strip: Name + LEAD/WIN badge + last delta
+        Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = if (compact) 5.dp else 10.dp, start = 4.dp, end = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .padding(top = if (compact) 5.dp else 10.dp, start = 4.dp, end = 4.dp)
+                .lightClickable(onClick = onRename)
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .lightClickable(onClick = onRename)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = player.name,
-                    fontSize = if (extraCompact) 10.sp else if (compact) 12.sp else 14.sp,
-                    color = content.copy(alpha = 0.78f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (badge != null) {
-                    Box(
-                        modifier = Modifier
-                            .background(content, RoundedCornerShape(3.dp))
-                            .padding(horizontal = 4.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = badge,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = bg,
-                        )
-                    }
-                }
-                player.lastDelta?.let { d ->
-                    val sign = if (d > 0) "+$d" else "$d"
+            Text(
+                text = player.name,
+                fontSize = if (extraCompact) 10.sp else if (compact) 12.sp else 14.sp,
+                color = content.copy(alpha = 0.78f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (badge != null) {
+                Box(
+                    modifier = Modifier
+                        .background(content, RoundedCornerShape(3.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                ) {
                     Text(
-                        text = sign,
-                        fontSize = if (extraCompact) 9.sp else 11.sp,
-                        color = content.copy(alpha = 0.7f),
+                        text = badge,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = bg,
                     )
                 }
             }
-            if (bonusBadges.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    bonusBadges.forEach { bText ->
-                        Text(
-                            text = bText,
-                            fontSize = 8.sp,
-                            color = content.copy(alpha = 0.85f),
-                            modifier = Modifier
-                                .border(0.75.dp, content.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                        )
-                    }
-                }
+            player.lastDelta?.let { d ->
+                val sign = if (d > 0) "+$d" else "$d"
+                Text(
+                    text = sign,
+                    fontSize = if (extraCompact) 9.sp else 11.sp,
+                    color = content.copy(alpha = 0.7f),
+                )
             }
         }
 
         // Giant Score Number
         Text(
             text = "${player.score}",
-            fontSize = if (extraCompact) 36.sp else if (compact) 50.sp else 72.sp,
+            fontSize = if (extraCompact) 34.sp else if (compact) 48.sp else 70.sp,
             fontWeight = FontWeight.Light,
             color = content,
             modifier = Modifier.align(Alignment.Center),
         )
 
-        // Bottom pill: Nertz calculator or ±N custom delta
-        Box(
+        // Bottom row: Direct 1-tap Bonus pills (Road +2, Army +2, etc.) + ±N / Nertz pill
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = if (compact) 6.dp else 10.dp)
-                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-                .lightClickable(onClick = onCustomOrNertz)
-                .padding(horizontal = if (extraCompact) 6.dp else 10.dp, vertical = 3.dp),
+                .padding(bottom = if (compact) 5.dp else 10.dp, start = 4.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = if (isNertz) "Nertz" else "±N",
-                fontSize = if (extraCompact) 10.sp else 11.sp,
-                color = content,
-            )
+            availableBonuses.forEach { bonus ->
+                val held = player.id in activeBonuses[bonus.id].orEmpty()
+                val shortText = if (extraCompact) bonus.shortBadge.substringBefore(" ") else bonus.shortBadge
+                Box(
+                    modifier = Modifier
+                        .background(if (held) content else bg, RoundedCornerShape(4.dp))
+                        .border(
+                            width = 1.dp,
+                            color = content.copy(alpha = if (held) 1f else 0.45f),
+                            shape = RoundedCornerShape(4.dp),
+                        )
+                        .lightClickable { onToggleBonus(bonus) }
+                        .padding(horizontal = if (extraCompact) 4.dp else 6.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = shortText,
+                        fontSize = if (extraCompact) 8.sp else 9.sp,
+                        fontWeight = if (held) FontWeight.Bold else FontWeight.Normal,
+                        color = if (held) bg else content,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                    .lightClickable(onClick = onCustomOrNertz)
+                    .padding(horizontal = if (extraCompact) 5.dp else 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = if (isNertz) "Nertz" else "±N",
+                    fontSize = if (extraCompact) 9.sp else 10.sp,
+                    color = content,
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun ScoreboardTableMenuOverlay(
+private fun ScoreboardGameMenuOverlay(
     state: ScoreboardState,
-    hasBonuses: Boolean,
     rollCount: Int,
     onDismiss: () -> Unit,
     onSelectPreset: (ScoreboardPreset) -> Unit,
     onOpenDice: () -> Unit,
-    onOpenAwards: () -> Unit,
     onOpenStats: () -> Unit,
     onOpenGames: () -> Unit,
     onAddPlayer: () -> Unit,
     onRemovePlayer: () -> Unit,
     onReset: () -> Unit,
-    onSwitchToList: () -> Unit,
+    onToggleViewMode: () -> Unit,
 ) {
     val content = LightThemeTokens.colors.content
     val bg = LightThemeTokens.colors.background
+    var showPresets by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(bg.copy(alpha = 0.97f))
+            .background(bg.copy(alpha = 0.98f))
             .padding(16.dp),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -1393,7 +1644,7 @@ private fun ScoreboardTableMenuOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                LightText(text = "Table Menu", variant = LightTextVariant.Subheading)
+                LightText(text = state.gameName, variant = LightTextVariant.Subheading)
                 Box(
                     modifier = Modifier
                         .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
@@ -1404,85 +1655,96 @@ private fun ScoreboardTableMenuOverlay(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ScoreStepBtn("Dice (${state.diceConfig.label})", Modifier.weight(1f), onClick = onOpenDice)
-                if (hasBonuses) {
-                    ScoreStepBtn("Awards", Modifier.weight(1f), onClick = onOpenAwards)
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ScoreStepBtn(
-                    if (rollCount > 0) "Roll Stats ($rollCount)" else "Roll Stats",
-                    Modifier.weight(1f),
-                    onClick = onOpenStats,
-                )
-                ScoreStepBtn("Saved Games", Modifier.weight(1f), onClick = onOpenGames)
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ScoreStepBtn("+ Player (${state.players.size})", Modifier.weight(1f), onClick = onAddPlayer)
-                ScoreStepBtn("− Player", Modifier.weight(1f), onClick = onRemovePlayer)
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ScoreStepBtn("List View", Modifier.weight(1f), onClick = onSwitchToList)
-                ScoreStepBtn("Reset Scores", Modifier.weight(1f), onClick = onReset)
-            }
-
             Spacer(modifier = Modifier.height(12.dp))
-            LightText(text = "GAME PRESET", variant = LightTextVariant.Detail, lighten = true)
-            Spacer(modifier = Modifier.height(6.dp))
 
             LightScrollView(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                ScoreboardPreset.entries.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        pair.forEach { preset ->
-                            val selected = state.gameName == preset.label
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .background(if (selected) content else bg, RoundedCornerShape(5.dp))
-                                    .border(
-                                        1.dp,
-                                        content.copy(alpha = if (selected) 1f else 0.45f),
-                                        RoundedCornerShape(5.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ScoreStepBtn(
+                        if (state.isTableView) "List View" else "Table View",
+                        Modifier.weight(1f),
+                        onClick = onToggleViewMode,
+                    )
+                    ScoreStepBtn(
+                        if (rollCount > 0) "Roll Stats ($rollCount)" else "Roll Stats",
+                        Modifier.weight(1f),
+                        onClick = onOpenStats,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ScoreStepBtn("Dice (${state.diceConfig.label})", Modifier.weight(1f), onClick = onOpenDice)
+                    ScoreStepBtn("Saved Games", Modifier.weight(1f), onClick = onOpenGames)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ScoreStepBtn("+ Player (${state.players.size})", Modifier.weight(1f), onClick = onAddPlayer)
+                    ScoreStepBtn("− Player", Modifier.weight(1f), onClick = onRemovePlayer)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ScoreStepBtn("Reset Scores", Modifier.weight(1f), onClick = onReset)
+                    ScoreStepBtn(
+                        if (showPresets) "Hide Games" else "Switch Game",
+                        Modifier.weight(1f),
+                        onClick = { showPresets = !showPresets },
+                    )
+                }
+
+                if (showPresets) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    LightText(text = "SWITCH GAME", variant = LightTextVariant.Detail, lighten = true)
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    ScoreboardPreset.entries.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            pair.forEach { preset ->
+                                val selected = state.gameName == preset.label
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .background(if (selected) content else bg, RoundedCornerShape(5.dp))
+                                        .border(
+                                            1.dp,
+                                            content.copy(alpha = if (selected) 1f else 0.45f),
+                                            RoundedCornerShape(5.dp),
+                                        )
+                                        .lightClickable { onSelectPreset(preset) }
+                                        .padding(vertical = 8.dp, horizontal = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) bg else content,
                                     )
-                                    .lightClickable { onSelectPreset(preset) }
-                                    .padding(vertical = 8.dp, horizontal = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = preset.label,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (selected) bg else content,
-                                )
+                                }
                             }
-                        }
-                        if (pair.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -1603,7 +1865,7 @@ private fun ScoreStepBtn(
                 shape = RoundedCornerShape(5.dp),
             )
             .lightClickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         LightText(text = label, variant = LightTextVariant.Detail)
