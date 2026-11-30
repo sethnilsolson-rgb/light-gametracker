@@ -74,6 +74,37 @@ data class MtgRulesTopic(
 )
 
 @Serializable
+data class DiceConfig(
+    val diceCount: Int = 2,
+    val sides: Int = 6,
+) {
+    val minSum: Int get() = diceCount.coerceAtLeast(1)
+    val maxSum: Int get() = diceCount.coerceAtLeast(1) * sides.coerceAtLeast(2)
+    val label: String get() = "${diceCount}d$sides"
+}
+
+data class ScoreboardBonusDef(
+    val id: String,
+    val label: String,
+    val shortBadge: String,
+    val points: Int,
+    val mutuallyExclusive: Boolean = true,
+)
+
+@Serializable
+data class DiceRollRecord(
+    val id: Long = 0L,
+    val timestampMs: Long = 0L,
+    val diceValues: List<Int> = emptyList(),
+    val total: Int = 0,
+    val diceCount: Int = 2,
+    val sides: Int = 6,
+    val playerId: Int? = null,
+    val playerName: String = "",
+    val isManual: Boolean = false,
+)
+
+@Serializable
 data class ScorePlayer(
     val id: Int,
     val name: String,
@@ -83,6 +114,7 @@ data class ScorePlayer(
 
 @Serializable
 data class ScoreboardState(
+    val sessionId: String = "",
     val gameName: String = "Free Score",
     val targetScore: Int? = null,
     val lowestWins: Boolean = false,
@@ -91,6 +123,21 @@ data class ScoreboardState(
         ScorePlayer(1, "Player 1"),
         ScorePlayer(2, "Player 2"),
     ),
+    val diceConfig: DiceConfig = DiceConfig(2, 6),
+    /** bonusId -> list of playerIds currently holding that bonus (size <= 1 for mutually exclusive bonuses). */
+    val activeBonuses: Map<String, List<Int>> = emptyMap(),
+)
+
+@Serializable
+data class SavedScoreboardSession(
+    val id: String,
+    val title: String,
+    val gameName: String,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+    val isFinished: Boolean = false,
+    val state: ScoreboardState,
+    val rolls: List<DiceRollRecord> = emptyList(),
 )
 
 enum class ScoreboardPreset(
@@ -99,17 +146,65 @@ enum class ScoreboardPreset(
     val lowestWins: Boolean,
     val defaultPlayers: Int,
     val isNertz: Boolean = false,
+    val defaultDice: DiceConfig = DiceConfig(2, 6),
+    val bonuses: List<ScoreboardBonusDef> = emptyList(),
 ) {
-    FREE("Free Score", null, false, 2),
-    NERTZ("Nertz (100)", 100, false, 4, isNertz = true),
-    CATAN("Catan (10 VP)", 10, false, 4),
-    UNO("Uno (500)", 500, false, 4),
-    SKYJO("Skyjo (Low)", 100, true, 4),
-    SCRABBLE("Scrabble", null, false, 2),
-    HEARTS("Hearts (Low)", 100, true, 4),
-    PHASE10("Phase 10", null, true, 4),
-    EUCHRE("Euchre (10)", 10, false, 4),
-    RUMMY("Rummy (500)", 500, false, 4),
+    FREE(
+        label = "Free Score",
+        targetScore = null,
+        lowestWins = false,
+        defaultPlayers = 2,
+        defaultDice = DiceConfig(2, 6),
+        bonuses = listOf(
+            ScoreboardBonusDef("custom_bonus_2", "Bonus Award (+2)", "Bonus +2", 2, mutuallyExclusive = true),
+        ),
+    ),
+    CATAN(
+        label = "Catan (10 VP)",
+        targetScore = 10,
+        lowestWins = false,
+        defaultPlayers = 4,
+        defaultDice = DiceConfig(2, 6),
+        bonuses = listOf(
+            ScoreboardBonusDef("longest_road", "Longest Road", "Road +2", 2, mutuallyExclusive = true),
+            ScoreboardBonusDef("largest_army", "Largest Army", "Army +2", 2, mutuallyExclusive = true),
+        ),
+    ),
+    NERTZ("Nertz (100)", 100, false, 4, isNertz = true, defaultDice = DiceConfig(2, 6)),
+    TICKET_TO_RIDE(
+        label = "Ticket to Ride",
+        targetScore = null,
+        lowestWins = false,
+        defaultPlayers = 4,
+        defaultDice = DiceConfig(2, 6),
+        bonuses = listOf(
+            ScoreboardBonusDef("longest_route", "Longest Route", "Route +10", 10, mutuallyExclusive = true),
+        ),
+    ),
+    YAHTZEE(
+        label = "Yahtzee",
+        targetScore = null,
+        lowestWins = false,
+        defaultPlayers = 4,
+        defaultDice = DiceConfig(5, 6),
+        bonuses = listOf(
+            ScoreboardBonusDef("upper_bonus", "Upper Bonus (+35)", "Upper +35", 35, mutuallyExclusive = false),
+        ),
+    ),
+    FARKLE("Farkle (10k)", 10000, false, 4, defaultDice = DiceConfig(6, 6)),
+    RISK("Risk", null, false, 4, defaultDice = DiceConfig(3, 6)),
+    UNO("Uno (500)", 500, false, 4, defaultDice = DiceConfig(2, 6)),
+    SKYJO("Skyjo (Low)", 100, true, 4, defaultDice = DiceConfig(2, 6)),
+    SCRABBLE("Scrabble", null, false, 2, defaultDice = DiceConfig(2, 6)),
+    HEARTS("Hearts (Low)", 100, true, 4, defaultDice = DiceConfig(2, 6)),
+    PHASE10("Phase 10", null, true, 4, defaultDice = DiceConfig(2, 6)),
+    EUCHRE("Euchre (10)", 10, false, 4, defaultDice = DiceConfig(2, 6)),
+    RUMMY("Rummy (500)", 500, false, 4, defaultDice = DiceConfig(2, 6));
+
+    companion object {
+        fun forGameName(gameName: String): ScoreboardPreset =
+            entries.firstOrNull { it.label.equals(gameName, ignoreCase = true) } ?: FREE
+    }
 }
 
 enum class ChessClockPreset(

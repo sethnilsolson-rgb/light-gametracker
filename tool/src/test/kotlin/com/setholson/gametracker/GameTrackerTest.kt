@@ -251,4 +251,107 @@ class GameTrackerTest {
         )
         assertEquals("Doubling Season", seasonMatches.first())
     }
+
+    @Test
+    fun catanBonusesTransferAndToggleAccurately() {
+        val longestRoad = com.setholson.gametracker.model.ScoreboardPreset.CATAN.bonuses.first { it.id == "longest_road" }
+        val largestArmy = com.setholson.gametracker.model.ScoreboardPreset.CATAN.bonuses.first { it.id == "largest_army" }
+
+        val initial = com.setholson.gametracker.model.ScoreboardState(
+            gameName = com.setholson.gametracker.model.ScoreboardPreset.CATAN.label,
+            targetScore = 10,
+            players = listOf(
+                com.setholson.gametracker.model.ScorePlayer(1, "Seth", score = 4),
+                com.setholson.gametracker.model.ScorePlayer(2, "Luke", score = 5),
+            ),
+        )
+
+        // Assign Longest Road (+2) to Seth
+        val s1 = com.setholson.gametracker.model.RollStatsCalculator.toggleBonus(initial, longestRoad, 1)
+        assertEquals(6, s1.players.first { it.id == 1 }.score)
+        assertEquals(5, s1.players.first { it.id == 2 }.score)
+        assertEquals(listOf(1), s1.activeBonuses["longest_road"])
+
+        // Transfer Longest Road from Seth to Luke: Seth -2, Luke +2
+        val s2 = com.setholson.gametracker.model.RollStatsCalculator.toggleBonus(s1, longestRoad, 2)
+        assertEquals(4, s2.players.first { it.id == 1 }.score)
+        assertEquals(7, s2.players.first { it.id == 2 }.score)
+        assertEquals(listOf(2), s2.activeBonuses["longest_road"])
+
+        // Grant Largest Army (+2) to Luke as well (now holds both -> 9 VP)
+        val s3 = com.setholson.gametracker.model.RollStatsCalculator.toggleBonus(s2, largestArmy, 2)
+        assertEquals(9, s3.players.first { it.id == 2 }.score)
+
+        // Tapping Longest Road on Luke again removes it (-2 -> 7 VP)
+        val s4 = com.setholson.gametracker.model.RollStatsCalculator.toggleBonus(s3, longestRoad, 2)
+        assertEquals(7, s4.players.first { it.id == 2 }.score)
+        assertEquals(null, s4.activeBonuses["longest_road"])
+        assertEquals(listOf(2), s4.activeBonuses["largest_army"])
+    }
+
+    @Test
+    fun rollStatsCalculator_computesExactProbabilitiesPlayerFilterAndMultiGameAggregation() {
+        val probs2d6 = com.setholson.gametracker.model.RollStatsCalculator.expectedProbabilities(2, 6)
+        assertEquals(11, probs2d6.size)
+        assertTrue(kotlin.math.abs(probs2d6.values.sum() - 1.0) < 1e-9)
+        assertTrue(kotlin.math.abs((probs2d6[7] ?: 0.0) - (6.0 / 36.0)) < 1e-9)
+        assertTrue(kotlin.math.abs((probs2d6[2] ?: 0.0) - (1.0 / 36.0)) < 1e-9)
+
+        val probs3d6 = com.setholson.gametracker.model.RollStatsCalculator.expectedProbabilities(3, 6)
+        assertEquals(16, probs3d6.size)
+        assertTrue(kotlin.math.abs(probs3d6.values.sum() - 1.0) < 1e-9)
+
+        val baseState = com.setholson.gametracker.model.ScoreboardState(
+            gameName = "Catan (10 VP)",
+            diceConfig = com.setholson.gametracker.model.DiceConfig(2, 6),
+        )
+        val game1 = com.setholson.gametracker.model.SavedScoreboardSession(
+            id = "g1",
+            title = "Catan 1",
+            gameName = "Catan (10 VP)",
+            createdAtMs = 1000L,
+            updatedAtMs = 2000L,
+            isFinished = true,
+            state = baseState,
+            rolls = listOf(
+                com.setholson.gametracker.model.DiceRollRecord(1, 1001, listOf(3, 4), 7, 2, 6, 1, "Seth", false),
+                com.setholson.gametracker.model.DiceRollRecord(2, 1002, emptyList(), 8, 2, 6, 2, "Luke", true),
+                com.setholson.gametracker.model.DiceRollRecord(3, 1003, listOf(5, 2), 7, 2, 6, 1, "Seth", false),
+            ),
+        )
+        val game2 = com.setholson.gametracker.model.SavedScoreboardSession(
+            id = "g2",
+            title = "Catan 2",
+            gameName = "Catan (10 VP)",
+            createdAtMs = 3000L,
+            updatedAtMs = 4000L,
+            isFinished = true,
+            state = baseState,
+            rolls = listOf(
+                com.setholson.gametracker.model.DiceRollRecord(4, 3001, listOf(4, 4), 8, 2, 6, 1, "Seth", false),
+                com.setholson.gametracker.model.DiceRollRecord(5, 3002, emptyList(), 6, 2, 6, 2, "Luke", true),
+            ),
+        )
+
+        // Combined across both Catan games
+        val combined = com.setholson.gametracker.model.RollStatsCalculator.computeDistribution(listOf(game1, game2))
+        assertEquals(5, combined.totalRolls)
+        assertEquals(2, combined.manualRolls)
+        assertEquals(2, combined.buckets.first { it.sumValue == 7 }.count)
+        assertEquals(2, combined.buckets.first { it.sumValue == 8 }.count)
+        assertEquals(1, combined.buckets.first { it.sumValue == 6 }.count)
+        assertEquals(2, combined.playerSummaries.size)
+        assertEquals("Seth", combined.playerSummaries[0].playerName)
+        assertEquals(3, combined.playerSummaries[0].rollCount)
+        assertEquals(2, combined.playerSummaries[0].sevensCount)
+
+        // Filtered to Luke across combined games
+        val lukeOnly = com.setholson.gametracker.model.RollStatsCalculator.computeDistribution(
+            sessions = listOf(game1, game2),
+            playerNameFilter = "Luke",
+        )
+        assertEquals(2, lukeOnly.totalRolls)
+        assertEquals(2, lukeOnly.manualRolls)
+        assertEquals(7.0, lukeOnly.average, 1e-9)
+    }
 }

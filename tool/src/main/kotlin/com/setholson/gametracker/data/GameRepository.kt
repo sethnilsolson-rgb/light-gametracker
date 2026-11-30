@@ -7,6 +7,7 @@ import com.setholson.gametracker.model.MoodSwingsState
 import com.setholson.gametracker.model.MtgCardDetail
 import com.setholson.gametracker.model.MtgCardRuling
 import com.setholson.gametracker.model.MtgTableState
+import com.setholson.gametracker.model.SavedScoreboardSession
 import com.setholson.gametracker.model.ScoreboardState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -51,6 +52,83 @@ class GameRepository(
             )
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Multi-Game Saved Scoreboard Sessions (with Dice Roll History)
+    // -------------------------------------------------------------------------
+
+    suspend fun listScoreboardSessions(): List<SavedScoreboardSession> = withContext(Dispatchers.IO) {
+        val indexRaw = database.gameDao().getStateJson(KEY_SCOREBOARD_SESSION_INDEX)
+        val ids = if (indexRaw != null) {
+            runCatching { json.decodeFromString<List<String>>(indexRaw) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        ids.mapNotNull { id ->
+            val raw = database.gameDao().getStateJson(sessionKey(id)) ?: return@mapNotNull null
+            runCatching { json.decodeFromString<SavedScoreboardSession>(raw) }.getOrNull()
+        }.sortedByDescending { it.updatedAtMs }
+    }
+
+    suspend fun getActiveScoreboardSessionId(): String? = withContext(Dispatchers.IO) {
+        database.gameDao().getStateJson(KEY_SCOREBOARD_ACTIVE_SESSION_ID)?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun setActiveScoreboardSessionId(sessionId: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            database.gameDao().saveState(SavedGameStateEntity(KEY_SCOREBOARD_ACTIVE_SESSION_ID, sessionId))
+        }
+    }
+
+    suspend fun loadScoreboardSession(sessionId: String): SavedScoreboardSession? = withContext(Dispatchers.IO) {
+        val raw = database.gameDao().getStateJson(sessionKey(sessionId)) ?: return@withContext null
+        runCatching { json.decodeFromString<SavedScoreboardSession>(raw) }.getOrNull()
+    }
+
+    suspend fun saveScoreboardSession(session: SavedScoreboardSession) = withContext(Dispatchers.IO) {
+        runCatching {
+            database.gameDao().saveState(
+                SavedGameStateEntity(sessionKey(session.id), json.encodeToString(session))
+            )
+            database.gameDao().saveState(
+                SavedGameStateEntity(KEY_SCOREBOARD_STATE, json.encodeToString(session.state))
+            )
+            val indexRaw = database.gameDao().getStateJson(KEY_SCOREBOARD_SESSION_INDEX)
+            val existingIds = if (indexRaw != null) {
+                runCatching { json.decodeFromString<List<String>>(indexRaw) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val nextIds = (listOf(session.id) + existingIds).distinct().take(100)
+            database.gameDao().saveState(
+                SavedGameStateEntity(KEY_SCOREBOARD_SESSION_INDEX, json.encodeToString(nextIds))
+            )
+        }
+    }
+
+    suspend fun deleteScoreboardSession(sessionId: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            database.gameDao().deleteState(sessionKey(sessionId))
+            val indexRaw = database.gameDao().getStateJson(KEY_SCOREBOARD_SESSION_INDEX)
+            val existingIds = if (indexRaw != null) {
+                runCatching { json.decodeFromString<List<String>>(indexRaw) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val nextIds = existingIds.filterNot { it == sessionId }
+            database.gameDao().saveState(
+                SavedGameStateEntity(KEY_SCOREBOARD_SESSION_INDEX, json.encodeToString(nextIds))
+            )
+            val activeId = database.gameDao().getStateJson(KEY_SCOREBOARD_ACTIVE_SESSION_ID)
+            if (activeId == sessionId) {
+                database.gameDao().saveState(
+                    SavedGameStateEntity(KEY_SCOREBOARD_ACTIVE_SESSION_ID, nextIds.firstOrNull().orEmpty())
+                )
+            }
+        }
+    }
+
+    private fun sessionKey(id: String): String = "scoreboard_session_$id"
 
     suspend fun loadMoodSwingsState(): MoodSwingsState? = withContext(Dispatchers.IO) {
         val raw = database.gameDao().getStateJson(KEY_MOOD_SWINGS_STATE) ?: return@withContext null
@@ -126,6 +204,8 @@ class GameRepository(
         const val DATABASE_NAME = "light_gametracker.db"
         private const val KEY_MTG_STATE = "mtg_table_state"
         private const val KEY_SCOREBOARD_STATE = "scoreboard_state"
+        private const val KEY_SCOREBOARD_SESSION_INDEX = "scoreboard_sessions_index"
+        private const val KEY_SCOREBOARD_ACTIVE_SESSION_ID = "scoreboard_active_session_id"
         private const val KEY_MOOD_SWINGS_STATE = "mood_swings_state"
 
         @Volatile

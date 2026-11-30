@@ -52,6 +52,9 @@ interface GameDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveState(entity: SavedGameStateEntity)
+
+    @Query("DELETE FROM saved_game_states WHERE stateKey = :key")
+    suspend fun deleteState(key: String)
 }
 
 @Database(

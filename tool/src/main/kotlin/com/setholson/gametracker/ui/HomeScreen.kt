@@ -24,6 +24,7 @@ import com.setholson.gametracker.data.GameRepository
 import com.setholson.gametracker.db.GameDatabase
 import com.setholson.gametracker.model.MoodSwingsState
 import com.setholson.gametracker.model.MtgTableState
+import com.setholson.gametracker.model.SavedScoreboardSession
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -55,6 +56,9 @@ class HomeViewModel(
     private val _savedMoodSwings = MutableStateFlow<MoodSwingsState?>(null)
     val savedMoodSwings: StateFlow<MoodSwingsState?> = _savedMoodSwings.asStateFlow()
 
+    private val _savedScoreboards = MutableStateFlow<List<SavedScoreboardSession>>(emptyList())
+    val savedScoreboards: StateFlow<List<SavedScoreboardSession>> = _savedScoreboards.asStateFlow()
+
     private val _cachedCardCount = MutableStateFlow(0)
     val cachedCardCount: StateFlow<Int> = _cachedCardCount.asStateFlow()
 
@@ -70,6 +74,7 @@ class HomeViewModel(
         viewModelScope.launch {
             _savedMtg.value = repository.loadMtgState()
             _savedMoodSwings.value = repository.loadMoodSwingsState()
+            _savedScoreboards.value = repository.listScoreboardSessions()
             _cachedCardCount.value = repository.getRecentCachedCards().size
         }
     }
@@ -124,6 +129,7 @@ class HomeScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val savedMtg by viewModel.savedMtg.collectAsState()
         val savedMoodSwings by viewModel.savedMoodSwings.collectAsState()
+        val savedScoreboards by viewModel.savedScoreboards.collectAsState()
         val cachedCardCount by viewModel.cachedCardCount.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val isDark = LightThemeController.isDarkTheme
@@ -246,9 +252,21 @@ class HomeScreen(
                             modifier = Modifier.padding(end = rightPad),
                         )
 
+                        val latestScoreboard = savedScoreboards.firstOrNull()
+                        val savedSbBadge = when {
+                            savedScoreboards.size > 1 -> "${savedScoreboards.size} saved"
+                            latestScoreboard != null && !latestScoreboard.isFinished &&
+                                (latestScoreboard.rolls.isNotEmpty() || latestScoreboard.state.players.any { it.score != 0 }) -> "Resume"
+                            else -> null
+                        }
                         HomeActionRow(
                             title = "Scoreboard (2–8 Players)",
-                            subtitle = "Nertz, Catan, Uno, Skyjo, Scrabble, Hearts & more",
+                            subtitle = if (latestScoreboard != null) {
+                                "${latestScoreboard.gameName} • Dice, awards, saved games & roll stats"
+                            } else {
+                                "Catan, Nertz, Ticket to Ride, Yahtzee, Uno, Skyjo & more"
+                            },
+                            badge = savedSbBadge,
                             onClick = {
                                 navigateTo(screenFactory = { act -> ScoreboardScreen(act) })
                             },

@@ -39,7 +39,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.gametracker.data.GameRepository
 import com.setholson.gametracker.db.GameDatabase
+import com.setholson.gametracker.model.DiceConfig
+import com.setholson.gametracker.model.DiceRollRecord
+import com.setholson.gametracker.model.RollStatsCalculator
+import com.setholson.gametracker.model.SavedScoreboardSession
 import com.setholson.gametracker.model.ScorePlayer
+import com.setholson.gametracker.model.ScoreboardBonusDef
 import com.setholson.gametracker.model.ScoreboardPreset
 import com.setholson.gametracker.model.ScoreboardState
 import com.thelightphone.sdk.LightScreen
@@ -56,7 +61,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
-import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -64,18 +68,34 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.UUID
+import kotlin.random.Random
 
 sealed interface ScoreboardEditAction {
     data class RenamePlayer(val playerId: Int, val currentName: String) : ScoreboardEditAction
     data class CustomDelta(val playerId: Int, val playerName: String) : ScoreboardEditAction
 }
 
+enum class ScoreboardOverlay {
+    NONE,
+    TABLE_MENU,
+    AWARDS,
+    DICE,
+    GAMES,
+    STATS,
+    STATS_COMBINE,
+}
+
 class ScoreboardViewModel(
     private val repository: GameRepository,
+    initialOverlay: ScoreboardOverlay = ScoreboardOverlay.NONE,
 ) : LightViewModel<Unit>() {
 
-    private val _state = MutableStateFlow(ScoreboardState())
-    val state: StateFlow<ScoreboardState> = _state.asStateFlow()
+    private val _session = MutableStateFlow(createFreshSession(ScoreboardPreset.FREE, isTableView = false))
+    val session: StateFlow<SavedScoreboardSession> = _session.asStateFlow()
+
+    private val _savedSessions = MutableStateFlow<List<SavedScoreboardSession>>(emptyList())
+    val savedSessions: StateFlow<List<SavedScoreboardSession>> = _savedSessions.asStateFlow()
 
     private val _editAction = MutableStateFlow<ScoreboardEditAction?>(null)
     val editAction: StateFlow<ScoreboardEditAction?> = _editAction.asStateFlow()
@@ -83,69 +103,217 @@ class ScoreboardViewModel(
     private val _nertzCalcPlayerId = MutableStateFlow<Int?>(null)
     val nertzCalcPlayerId: StateFlow<Int?> = _nertzCalcPlayerId.asStateFlow()
 
-    private val _showTableMenu = MutableStateFlow(false)
-    val showTableMenu: StateFlow<Boolean> = _showTableMenu.asStateFlow()
+    private val _overlay = MutableStateFlow(initialOverlay)
+    val overlay: StateFlow<ScoreboardOverlay> = _overlay.asStateFlow()
+
+    private val _selectedRollerId = MutableStateFlow<Int?>(1)
+    val selectedRollerId: StateFlow<Int?> = _selectedRollerId.asStateFlow()
+
+    private val _autoAdvanceRoller = MutableStateFlow(true)
+    val autoAdvanceRoller: StateFlow<Boolean> = _autoAdvanceRoller.asStateFlow()
 
     init {
         viewModelScope.launch {
-            repository.loadScoreboardState()?.let { saved ->
-                _state.value = saved
+            val all = repository.listScoreboardSessions()
+            val activeId = repository.getActiveScoreboardSessionId()
+            val restored = activeId?.let { id -> all.firstOrNull { it.id == id } }
+                ?: all.firstOrNull()
+                ?: repository.loadScoreboardState()?.let { legacy ->
+                    val id = legacy.sessionId.ifBlank { newSessionId() }
+                    val now = System.currentTimeMillis()
+                    val preset = ScoreboardPreset.forGameName(legacy.gameName)
+                    val fixedState = legacy.copy(
+                        sessionId = id,
+                        diceConfig = if (legacy.diceConfig.diceCount <= 0) preset.defaultDice else legacy.diceConfig,
+                    )
+                    SavedScoreboardSession(
+                        id = id,
+                        title = fixedState.gameName,
+                        gameName = fixedState.gameName,
+                        createdAtMs = now,
+                        updatedAtMs = now,
+                        isFinished = false,
+                        state = fixedState,
+                        rolls = emptyList(),
+                    )
+                }
+
+            if (restored != null) {
+                _session.value = restored
+                _selectedRollerId.value = restored.state.players.firstOrNull()?.id
+                if (all.none { it.id == restored.id }) {
+                    repository.saveScoreboardSession(restored)
+                    repository.setActiveScoreboardSessionId(restored.id)
+                    _savedSessions.value = listOf(restored) + all
+                } else {
+                    _savedSessions.value = all
+                }
+            } else {
+                _savedSessions.value = all
             }
         }
     }
 
-    private fun updateAndPersist(transform: (ScoreboardState) -> ScoreboardState) {
-        val next = transform(_state.value)
-        _state.value = next
+    private fun newSessionId(): String = UUID.randomUUID().toString().take(12)
+
+    private fun createFreshSession(
+        preset: ScoreboardPreset,
+        isTableView: Boolean,
+        existingNames: List<String> = emptyList(),
+    ): SavedScoreboardSession {
+        val now = System.currentTimeMillis()
+        val id = newSessionId()
+        val maxPlayers = if (isTableView) 6 else 8
+        val targetCount = existingNames.size.coerceAtLeast(preset.defaultPlayers).coerceAtMost(maxPlayers)
+        val players = (1..targetCount).map { idx ->
+            val name = existingNames.getOrNull(idx - 1)?.takeIf { it.isNotBlank() } ?: "Player $idx"
+            ScorePlayer(id = idx, name = name, score = 0, lastDelta = null)
+        }
+        val state = ScoreboardState(
+            sessionId = id,
+            gameName = preset.label,
+            targetScore = preset.targetScore,
+            lowestWins = preset.lowestWins,
+            isTableView = isTableView,
+            players = players,
+            diceConfig = preset.defaultDice,
+            activeBonuses = emptyMap(),
+        )
+        return SavedScoreboardSession(
+            id = id,
+            title = preset.label,
+            gameName = preset.label,
+            createdAtMs = now,
+            updatedAtMs = now,
+            isFinished = false,
+            state = state,
+            rolls = emptyList(),
+        )
+    }
+
+    private fun persistSession(next: SavedScoreboardSession) {
+        _session.value = next
+        _savedSessions.value = (listOf(next) + _savedSessions.value.filterNot { it.id == next.id })
+            .sortedByDescending { it.updatedAtMs }
         viewModelScope.launch {
-            repository.saveScoreboardState(next)
+            repository.saveScoreboardSession(next)
+            repository.setActiveScoreboardSessionId(next.id)
         }
     }
 
+    private fun updateState(transform: (ScoreboardState) -> ScoreboardState) {
+        val cur = _session.value
+        val nextState = transform(cur.state).copy(sessionId = cur.id)
+        val next = cur.copy(
+            title = nextState.gameName,
+            gameName = nextState.gameName,
+            updatedAtMs = System.currentTimeMillis(),
+            state = nextState,
+        )
+        persistSession(next)
+    }
+
+    fun setOverlay(target: ScoreboardOverlay) {
+        _overlay.value = target
+    }
+
     fun toggleViewMode() {
-        _showTableMenu.value = false
-        updateAndPersist { current ->
+        _overlay.value = ScoreboardOverlay.NONE
+        updateState { current ->
             val nextTable = !current.isTableView
-            // Tabletop mode supports up to 6 players cleanly
             val players = if (nextTable && current.players.size > 6) {
                 current.players.take(6)
             } else {
                 current.players
             }
-            current.copy(isTableView = nextTable, players = players)
+            val validIds = players.map { it.id }.toSet()
+            val prunedBonuses = current.activeBonuses.mapValues { (_, holders) ->
+                holders.filter { it in validIds }
+            }.filterValues { it.isNotEmpty() }
+            current.copy(isTableView = nextTable, players = players, activeBonuses = prunedBonuses)
         }
-    }
-
-    fun setShowTableMenu(show: Boolean) {
-        _showTableMenu.value = show
     }
 
     fun applyPreset(preset: ScoreboardPreset) {
-        updateAndPersist { current ->
-            val maxPlayers = if (current.isTableView) 6 else 8
-            val targetCount = current.players.size.coerceAtLeast(preset.defaultPlayers).coerceAtMost(maxPlayers)
-            val players = (1..targetCount).map { idx ->
-                val existingName = current.players.getOrNull(idx - 1)?.name ?: "Player $idx"
-                ScorePlayer(id = idx, name = existingName, score = 0, lastDelta = null)
-            }
-            ScoreboardState(
-                gameName = preset.label,
-                targetScore = preset.targetScore,
-                lowestWins = preset.lowestWins,
-                isTableView = current.isTableView,
-                players = players,
-            )
+        val cur = _session.value
+        val hasProgress = cur.rolls.isNotEmpty() || cur.state.players.any { it.score != 0 }
+        if (hasProgress) {
+            // Preserve the current in-progress game as its own saved session and start fresh!
+            startNewGame(preset)
+        } else {
+            val fresh = createFreshSession(
+                preset = preset,
+                isTableView = cur.state.isTableView,
+                existingNames = cur.state.players.map { it.name },
+            ).copy(id = cur.id, createdAtMs = cur.createdAtMs)
+            val fixedState = fresh.state.copy(sessionId = cur.id)
+            persistSession(fresh.copy(state = fixedState))
+            _selectedRollerId.value = fixedState.players.firstOrNull()?.id
+            _overlay.value = ScoreboardOverlay.NONE
         }
-        _showTableMenu.value = false
+    }
+
+    fun startNewGame(preset: ScoreboardPreset) {
+        val cur = _session.value
+        val fresh = createFreshSession(
+            preset = preset,
+            isTableView = cur.state.isTableView,
+            existingNames = cur.state.players.map { it.name },
+        )
+        persistSession(fresh)
+        _selectedRollerId.value = fresh.state.players.firstOrNull()?.id
+        _overlay.value = ScoreboardOverlay.NONE
+    }
+
+    fun resumeSession(sessionId: String) {
+        val target = _savedSessions.value.firstOrNull { it.id == sessionId } ?: return
+        _session.value = target
+        _selectedRollerId.value = target.state.players.firstOrNull()?.id
+        _overlay.value = ScoreboardOverlay.NONE
+        viewModelScope.launch {
+            repository.setActiveScoreboardSessionId(target.id)
+        }
+    }
+
+    fun finishCurrentGameAndShowStats() {
+        val cur = _session.value
+        val finished = cur.copy(
+            isFinished = true,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        persistSession(finished)
+        _overlay.value = ScoreboardOverlay.STATS
+    }
+
+    fun deleteSession(sessionId: String) {
+        viewModelScope.launch {
+            repository.deleteScoreboardSession(sessionId)
+            val remaining = _savedSessions.value.filterNot { it.id == sessionId }
+            _savedSessions.value = remaining
+            if (_session.value.id == sessionId) {
+                val next = remaining.firstOrNull() ?: createFreshSession(
+                    ScoreboardPreset.FREE,
+                    isTableView = _session.value.state.isTableView,
+                )
+                _session.value = next
+                _selectedRollerId.value = next.state.players.firstOrNull()?.id
+            }
+        }
     }
 
     fun adjustScore(playerId: Int, delta: Int) {
-        updateAndPersist { current ->
+        updateState { current ->
             current.copy(
                 players = current.players.map { p ->
                     if (p.id == playerId) p.copy(score = p.score + delta, lastDelta = delta) else p
                 },
             )
+        }
+    }
+
+    fun toggleBonus(bonus: ScoreboardBonusDef, playerId: Int) {
+        updateState { current ->
+            RollStatsCalculator.toggleBonus(current, bonus, playerId)
         }
     }
 
@@ -160,9 +328,9 @@ class ScoreboardViewModel(
     }
 
     fun addPlayer() {
-        updateAndPersist { current ->
+        updateState { current ->
             val maxPlayers = if (current.isTableView) 6 else 8
-            if (current.players.size >= maxPlayers) return@updateAndPersist current
+            if (current.players.size >= maxPlayers) return@updateState current
             val nextId = (current.players.maxOfOrNull { it.id } ?: 0) + 1
             current.copy(
                 players = current.players + ScorePlayer(id = nextId, name = "Player ${current.players.size + 1}"),
@@ -171,23 +339,110 @@ class ScoreboardViewModel(
     }
 
     fun removeLastPlayer() {
-        updateAndPersist { current ->
-            if (current.players.size <= 2) return@updateAndPersist current
-            current.copy(players = current.players.dropLast(1))
-        }
-    }
-
-    fun resetScores() {
-        _showTableMenu.value = false
-        updateAndPersist { current ->
+        updateState { current ->
+            if (current.players.size <= 2) return@updateState current
+            val removed = current.players.last()
+            val nextBonuses = current.activeBonuses.mapValues { (_, holders) ->
+                holders.filterNot { it == removed.id }
+            }.filterValues { it.isNotEmpty() }
             current.copy(
-                players = current.players.map { it.copy(score = 0, lastDelta = null) },
+                players = current.players.dropLast(1),
+                activeBonuses = nextBonuses,
             )
         }
     }
 
+    fun resetScores() {
+        _overlay.value = ScoreboardOverlay.NONE
+        val cur = _session.value
+        val nextState = cur.state.copy(
+            players = cur.state.players.map { it.copy(score = 0, lastDelta = null) },
+            activeBonuses = emptyMap(),
+        )
+        persistSession(
+            cur.copy(
+                updatedAtMs = System.currentTimeMillis(),
+                isFinished = false,
+                state = nextState,
+                rolls = emptyList(),
+            )
+        )
+    }
+
+    fun selectRoller(playerId: Int?) {
+        _selectedRollerId.value = playerId
+    }
+
+    fun toggleAutoAdvanceRoller() {
+        _autoAdvanceRoller.value = !_autoAdvanceRoller.value
+    }
+
+    fun changeDiceConfig(config: DiceConfig) {
+        updateState { it.copy(diceConfig = config) }
+    }
+
+    fun rollVirtualDice() {
+        val cur = _session.value
+        val dice = cur.state.diceConfig
+        val values = List(dice.diceCount.coerceIn(1, 6)) {
+            Random.nextInt(1, dice.sides.coerceIn(2, 20) + 1)
+        }
+        recordRoll(values = values, total = values.sum(), isManual = false)
+    }
+
+    fun logManualRoll(total: Int) {
+        val dice = _session.value.state.diceConfig
+        val clamped = total.coerceIn(dice.minSum, dice.maxSum)
+        recordRoll(values = emptyList(), total = clamped, isManual = true)
+    }
+
+    private fun recordRoll(values: List<Int>, total: Int, isManual: Boolean) {
+        val cur = _session.value
+        val players = cur.state.players
+        val roller = players.firstOrNull { it.id == _selectedRollerId.value } ?: players.firstOrNull()
+        val now = System.currentTimeMillis()
+        val record = DiceRollRecord(
+            id = now + Random.nextInt(1000),
+            timestampMs = now,
+            diceValues = values,
+            total = total,
+            diceCount = cur.state.diceConfig.diceCount,
+            sides = cur.state.diceConfig.sides,
+            playerId = roller?.id,
+            playerName = roller?.name.orEmpty(),
+            isManual = isManual,
+        )
+        persistSession(
+            cur.copy(
+                updatedAtMs = now,
+                rolls = cur.rolls + record,
+            )
+        )
+        if (_autoAdvanceRoller.value && players.size > 1 && roller != null) {
+            val idx = players.indexOfFirst { it.id == roller.id }
+            if (idx >= 0) {
+                _selectedRollerId.value = players[(idx + 1) % players.size].id
+            }
+        }
+    }
+
+    fun undoLastRoll() {
+        val cur = _session.value
+        if (cur.rolls.isEmpty()) return
+        val removed = cur.rolls.last()
+        persistSession(
+            cur.copy(
+                updatedAtMs = System.currentTimeMillis(),
+                rolls = cur.rolls.dropLast(1),
+            )
+        )
+        if (removed.playerId != null && cur.state.players.any { it.id == removed.playerId }) {
+            _selectedRollerId.value = removed.playerId
+        }
+    }
+
     fun startEdit(action: ScoreboardEditAction) {
-        _showTableMenu.value = false
+        _overlay.value = ScoreboardOverlay.NONE
         _editAction.value = action
     }
 
@@ -202,13 +457,29 @@ class ScoreboardViewModel(
         when (action) {
             is ScoreboardEditAction.RenamePlayer -> {
                 if (trimmed.isNotBlank()) {
-                    updateAndPersist { current ->
-                        current.copy(
-                            players = current.players.map { p ->
-                                if (p.id == action.playerId) p.copy(name = trimmed.take(20)) else p
-                            },
-                        )
+                    val cur = _session.value
+                    val oldName = cur.state.players.firstOrNull { it.id == action.playerId }?.name
+                    val newName = trimmed.take(20)
+                    val nextState = cur.state.copy(
+                        players = cur.state.players.map { p ->
+                            if (p.id == action.playerId) p.copy(name = newName) else p
+                        },
+                    )
+                    // Keep roll history player labels in sync when renaming mid-game
+                    val nextRolls = if (oldName != null) {
+                        cur.rolls.map { r ->
+                            if (r.playerId == action.playerId) r.copy(playerName = newName) else r
+                        }
+                    } else {
+                        cur.rolls
                     }
+                    persistSession(
+                        cur.copy(
+                            updatedAtMs = System.currentTimeMillis(),
+                            state = nextState,
+                            rolls = nextRolls,
+                        )
+                    )
                 }
             }
             is ScoreboardEditAction.CustomDelta -> {
@@ -223,6 +494,7 @@ class ScoreboardViewModel(
 
 class ScoreboardScreen(
     private val sealedActivity: SealedLightActivity,
+    private val initialOpenGames: Boolean = false,
 ) : LightScreen<Unit, ScoreboardViewModel>(sealedActivity) {
 
     private val repository = GameRepository.getInstance {
@@ -239,7 +511,10 @@ class ScoreboardScreen(
     override val viewModelClass: Class<ScoreboardViewModel>
         get() = ScoreboardViewModel::class.java
 
-    override fun createViewModel() = ScoreboardViewModel(repository)
+    override fun createViewModel() = ScoreboardViewModel(
+        repository = repository,
+        initialOverlay = if (initialOpenGames) ScoreboardOverlay.GAMES else ScoreboardOverlay.NONE,
+    )
 
     override fun willShow() {
         super.willShow()
@@ -259,11 +534,19 @@ class ScoreboardScreen(
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
-        val state by viewModel.state.collectAsState()
+        val session by viewModel.session.collectAsState()
+        val savedSessions by viewModel.savedSessions.collectAsState()
         val editAction by viewModel.editAction.collectAsState()
         val nertzPlayerId by viewModel.nertzCalcPlayerId.collectAsState()
-        val showTableMenu by viewModel.showTableMenu.collectAsState()
+        val overlay by viewModel.overlay.collectAsState()
+        val selectedRollerId by viewModel.selectedRollerId.collectAsState()
+        val autoAdvanceRoller by viewModel.autoAdvanceRoller.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
+
+        val state = session.state
+        val rolls = session.rolls
+        val activePreset = remember(state.gameName) { ScoreboardPreset.forGameName(state.gameName) }
+        val availableBonuses = activePreset.bonuses
 
         val textFieldState = rememberTextFieldState("")
         val keyboardOptionsFlow = rememberKeyboardOptions()
@@ -288,6 +571,11 @@ class ScoreboardScreen(
                 state.players.any { it.score >= target }
             } ?: false
 
+            fun badgesForPlayer(playerId: Int): List<String> =
+                availableBonuses.filter { bonus ->
+                    playerId in state.activeBonuses[bonus.id].orEmpty()
+                }.map { it.shortBadge }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -297,7 +585,7 @@ class ScoreboardScreen(
                             Modifier.swipeToBack {
                                 when {
                                     nertzPlayerId != null -> viewModel.openNertzCalc(null)
-                                    showTableMenu -> viewModel.setShowTableMenu(false)
+                                    overlay != ScoreboardOverlay.NONE -> viewModel.setOverlay(ScoreboardOverlay.NONE)
                                     else -> goBack()
                                 }
                             }
@@ -356,6 +644,7 @@ class ScoreboardScreen(
                                 ScoreboardTableZone(
                                     player = player,
                                     badge = badge,
+                                    bonusBadges = badgesForPlayer(player.id),
                                     isNertz = isNertzMode,
                                     compact = compact,
                                     extraCompact = extraCompact,
@@ -387,7 +676,7 @@ class ScoreboardScreen(
                             }
                         }
 
-                        // Slim Center Strip: Back | Game Name (tap for presets/players) | List
+                        // Slim Center Strip: Back | Game Menu | List (clean, zero triangles)
                         Column(modifier = Modifier.fillMaxWidth()) {
                             HorizontalDivider(thickness = 1.dp, color = dividerColor)
                             Row(
@@ -409,11 +698,11 @@ class ScoreboardScreen(
                                 Box(
                                     modifier = Modifier
                                         .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                                        .lightClickable { viewModel.setShowTableMenu(true) }
+                                        .lightClickable { viewModel.setOverlay(ScoreboardOverlay.TABLE_MENU) }
                                         .padding(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
                                     Text(
-                                        text = "${state.gameName} ▾",
+                                        text = "${state.gameName} • Menu",
                                         fontSize = 11.sp,
                                         color = content,
                                         maxLines = 1,
@@ -458,6 +747,7 @@ class ScoreboardScreen(
                                 ScoreboardTableZone(
                                     player = player,
                                     badge = badge,
+                                    bonusBadges = badgesForPlayer(player.id),
                                     isNertz = isNertzMode,
                                     compact = compact,
                                     extraCompact = extraCompact,
@@ -492,36 +782,11 @@ class ScoreboardScreen(
 
                     CornerBatteryBadge(
                         isForeground = isForeground,
-                        showBattery = !showTableMenu && nertzPlayerId == null,
+                        showBattery = overlay == ScoreboardOverlay.NONE && nertzPlayerId == null,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(top = 6.dp, end = 8.dp),
                     )
-
-                    // Table Options Overlay (Game Preset, +/- Player, Reset, List View)
-                    if (showTableMenu) {
-                        ScoreboardTableMenuOverlay(
-                            state = state,
-                            onDismiss = { viewModel.setShowTableMenu(false) },
-                            onSelectPreset = { p ->
-                                runCatching { sealedActivity.vibrator.click() }
-                                viewModel.applyPreset(p)
-                            },
-                            onAddPlayer = {
-                                runCatching { sealedActivity.vibrator.click() }
-                                viewModel.addPlayer()
-                            },
-                            onRemovePlayer = {
-                                runCatching { sealedActivity.vibrator.click() }
-                                viewModel.removeLastPlayer()
-                            },
-                            onReset = {
-                                runCatching { sealedActivity.vibrator.click() }
-                                viewModel.resetScores()
-                            },
-                            onSwitchToList = { viewModel.toggleViewMode() },
-                        )
-                    }
                 } else {
                     // Single-Scorekeeper Upright List Mode
                     Column(modifier = Modifier.fillMaxSize()) {
@@ -579,7 +844,7 @@ class ScoreboardScreen(
                             }
                         }
 
-                        // Game info strip
+                        // Game info strip + subtle End-of-Game Roll Stats prompt when goal reached
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -588,11 +853,20 @@ class ScoreboardScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val ruleSummary = buildString {
-                                append(if (state.lowestWins) "Lowest score wins" else "Highest score wins")
+                                append(if (state.lowestWins) "Lowest wins" else "Highest wins")
                                 state.targetScore?.let { append(" • Goal: $it") }
-                                if (isNertzMode) append(" • +1 played, −2 Nertz left")
+                                if (isNertzMode) append(" • +1 / −2")
                             }
                             LightText(text = ruleSummary, variant = LightTextVariant.Detail, lighten = true)
+                            if (targetReached && rolls.isNotEmpty()) {
+                                LightText(
+                                    text = "View Stats →",
+                                    variant = LightTextVariant.Detail,
+                                    modifier = Modifier.lightClickable {
+                                        viewModel.finishCurrentGameAndShowStats()
+                                    },
+                                )
+                            }
                         }
 
                         LightScrollView(
@@ -610,6 +884,7 @@ class ScoreboardScreen(
                                     isLead -> "LEAD"
                                     else -> null
                                 }
+                                val heldBonuses = badgesForPlayer(player.id)
 
                                 Column(
                                     modifier = Modifier
@@ -620,7 +895,7 @@ class ScoreboardScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Row(
+                                        Column(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .lightClickable {
@@ -629,25 +904,48 @@ class ScoreboardScreen(
                                                         ScoreboardEditAction.RenamePlayer(player.id, player.name),
                                                     )
                                                 },
-                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            LightText(
-                                                text = player.name,
-                                                variant = LightTextVariant.Subheading,
-                                            )
-                                            if (statusBadge != null) {
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Box(
-                                                    modifier = Modifier
-                                                        .background(content, RoundedCornerShape(3.dp))
-                                                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                                                ) {
-                                                    Text(
-                                                        text = statusBadge,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = bg,
-                                                    )
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                LightText(
+                                                    text = player.name,
+                                                    variant = LightTextVariant.Subheading,
+                                                )
+                                                if (statusBadge != null) {
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .background(content, RoundedCornerShape(3.dp))
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = statusBadge,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = bg,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (heldBonuses.isNotEmpty()) {
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    heldBonuses.forEach { bText ->
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .border(
+                                                                    1.dp,
+                                                                    content.copy(alpha = 0.6f),
+                                                                    RoundedCornerShape(3.dp),
+                                                                )
+                                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = bText,
+                                                                fontSize = 9.sp,
+                                                                color = content,
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -737,12 +1035,38 @@ class ScoreboardScreen(
                             )
                         }
 
-                        // Bottom controls bar
-                        HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.25f))
+                        // Tucked Minimalist Utility Strip (hidden away inside clean overlays until tapped)
+                        HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.22f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = sidePad, vertical = 8.dp),
+                                .padding(horizontal = sidePad, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ScoreStepBtn("Dice (${state.diceConfig.label})", Modifier.weight(1.1f)) {
+                                viewModel.setOverlay(ScoreboardOverlay.DICE)
+                            }
+                            if (availableBonuses.isNotEmpty()) {
+                                ScoreStepBtn("Awards", Modifier.weight(0.95f)) {
+                                    viewModel.setOverlay(ScoreboardOverlay.AWARDS)
+                                }
+                            }
+                            ScoreStepBtn(
+                                if (rolls.isEmpty()) "Stats" else "Stats (${rolls.size})",
+                                Modifier.weight(1f),
+                            ) {
+                                viewModel.setOverlay(ScoreboardOverlay.STATS)
+                            }
+                            ScoreStepBtn("Games", Modifier.weight(0.9f)) {
+                                viewModel.setOverlay(ScoreboardOverlay.GAMES)
+                            }
+                        }
+
+                        // Bottom controls bar
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = sidePad, end = sidePad, bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             ScoreStepBtn("+ Player", Modifier.weight(1f)) { viewModel.addPlayer() }
@@ -752,6 +1076,116 @@ class ScoreboardScreen(
                                 viewModel.resetScores()
                             }
                         }
+                    }
+                }
+
+                // Tucked Overlays (work cleanly in both List and Table modes)
+                when (overlay) {
+                    ScoreboardOverlay.NONE -> Unit
+
+                    ScoreboardOverlay.TABLE_MENU -> {
+                        ScoreboardTableMenuOverlay(
+                            state = state,
+                            hasBonuses = availableBonuses.isNotEmpty(),
+                            rollCount = rolls.size,
+                            onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                            onSelectPreset = { p ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.applyPreset(p)
+                            },
+                            onOpenDice = { viewModel.setOverlay(ScoreboardOverlay.DICE) },
+                            onOpenAwards = { viewModel.setOverlay(ScoreboardOverlay.AWARDS) },
+                            onOpenStats = { viewModel.setOverlay(ScoreboardOverlay.STATS) },
+                            onOpenGames = { viewModel.setOverlay(ScoreboardOverlay.GAMES) },
+                            onAddPlayer = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.addPlayer()
+                            },
+                            onRemovePlayer = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.removeLastPlayer()
+                            },
+                            onReset = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.resetScores()
+                            },
+                            onSwitchToList = { viewModel.toggleViewMode() },
+                        )
+                    }
+
+                    ScoreboardOverlay.AWARDS -> {
+                        ScoreboardAwardsOverlay(
+                            state = state,
+                            bonuses = availableBonuses,
+                            onToggleBonus = { bonus, pid ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.toggleBonus(bonus, pid)
+                            },
+                            onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                        )
+                    }
+
+                    ScoreboardOverlay.DICE -> {
+                        ScoreboardDiceOverlay(
+                            state = state,
+                            rolls = rolls,
+                            selectedRollerId = selectedRollerId,
+                            autoAdvanceRoller = autoAdvanceRoller,
+                            onSelectRoller = { viewModel.selectRoller(it) },
+                            onToggleAutoAdvance = { viewModel.toggleAutoAdvanceRoller() },
+                            onChangeDiceConfig = { viewModel.changeDiceConfig(it) },
+                            onRollVirtual = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.rollVirtualDice()
+                            },
+                            onLogManualRoll = { sum ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.logManualRoll(sum)
+                            },
+                            onUndoLastRoll = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.undoLastRoll()
+                            },
+                            onOpenStats = { viewModel.setOverlay(ScoreboardOverlay.STATS) },
+                            onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                        )
+                    }
+
+                    ScoreboardOverlay.GAMES -> {
+                        SavedGamesOverlay(
+                            currentSessionId = session.id,
+                            currentState = state,
+                            currentRollCount = rolls.size,
+                            sessions = savedSessions,
+                            onNewGame = { preset ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.startNewGame(preset)
+                            },
+                            onFinishCurrentGame = {
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.finishCurrentGameAndShowStats()
+                            },
+                            onResumeSession = { id ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.resumeSession(id)
+                            },
+                            onDeleteSession = { id ->
+                                runCatching { sealedActivity.vibrator.click() }
+                                viewModel.deleteSession(id)
+                            },
+                            onOpenCombinedStats = { viewModel.setOverlay(ScoreboardOverlay.STATS_COMBINE) },
+                            onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                        )
+                    }
+
+                    ScoreboardOverlay.STATS, ScoreboardOverlay.STATS_COMBINE -> {
+                        RollStatsOverlay(
+                            currentSession = session,
+                            allSessions = savedSessions,
+                            startInCombineMode = overlay == ScoreboardOverlay.STATS_COMBINE,
+                            onOpenDice = { viewModel.setOverlay(ScoreboardOverlay.DICE) },
+                            onDismiss = { viewModel.setOverlay(ScoreboardOverlay.NONE) },
+                        )
                     }
                 }
 
@@ -779,6 +1213,7 @@ class ScoreboardScreen(
 private fun ScoreboardTableZone(
     player: ScorePlayer,
     badge: String?,
+    bonusBadges: List<String>,
     isNertz: Boolean,
     compact: Boolean,
     extraCompact: Boolean,
@@ -840,44 +1275,63 @@ private fun ScoreboardTableZone(
             }
         }
 
-        // Top strip: Name + LEAD/WIN badge + last delta
-        Row(
+        // Top strip: Name + LEAD/WIN badge + last delta + subtle bonus pills
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = if (compact) 5.dp else 10.dp, start = 4.dp, end = 4.dp)
-                .lightClickable(onClick = onRename)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(top = if (compact) 5.dp else 10.dp, start = 4.dp, end = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = player.name,
-                fontSize = if (extraCompact) 10.sp else if (compact) 12.sp else 14.sp,
-                color = content.copy(alpha = 0.78f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (badge != null) {
-                Box(
-                    modifier = Modifier
-                        .background(content, RoundedCornerShape(3.dp))
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                ) {
+            Row(
+                modifier = Modifier
+                    .lightClickable(onClick = onRename)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = player.name,
+                    fontSize = if (extraCompact) 10.sp else if (compact) 12.sp else 14.sp,
+                    color = content.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (badge != null) {
+                    Box(
+                        modifier = Modifier
+                            .background(content, RoundedCornerShape(3.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = badge,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = bg,
+                        )
+                    }
+                }
+                player.lastDelta?.let { d ->
+                    val sign = if (d > 0) "+$d" else "$d"
                     Text(
-                        text = badge,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = bg,
+                        text = sign,
+                        fontSize = if (extraCompact) 9.sp else 11.sp,
+                        color = content.copy(alpha = 0.7f),
                     )
                 }
             }
-            player.lastDelta?.let { d ->
-                val sign = if (d > 0) "+$d" else "$d"
-                Text(
-                    text = sign,
-                    fontSize = if (extraCompact) 9.sp else 11.sp,
-                    color = content.copy(alpha = 0.7f),
-                )
+            if (bonusBadges.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    bonusBadges.forEach { bText ->
+                        Text(
+                            text = bText,
+                            fontSize = 8.sp,
+                            color = content.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .border(0.75.dp, content.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -911,8 +1365,14 @@ private fun ScoreboardTableZone(
 @Composable
 private fun ScoreboardTableMenuOverlay(
     state: ScoreboardState,
+    hasBonuses: Boolean,
+    rollCount: Int,
     onDismiss: () -> Unit,
     onSelectPreset: (ScoreboardPreset) -> Unit,
+    onOpenDice: () -> Unit,
+    onOpenAwards: () -> Unit,
+    onOpenStats: () -> Unit,
+    onOpenGames: () -> Unit,
     onAddPlayer: () -> Unit,
     onRemovePlayer: () -> Unit,
     onReset: () -> Unit,
@@ -933,7 +1393,7 @@ private fun ScoreboardTableMenuOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                LightText(text = "Table Scoreboard", variant = LightTextVariant.Subheading)
+                LightText(text = "Table Menu", variant = LightTextVariant.Subheading)
                 Box(
                     modifier = Modifier
                         .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
@@ -945,6 +1405,28 @@ private fun ScoreboardTableMenuOverlay(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ScoreStepBtn("Dice (${state.diceConfig.label})", Modifier.weight(1f), onClick = onOpenDice)
+                if (hasBonuses) {
+                    ScoreStepBtn("Awards", Modifier.weight(1f), onClick = onOpenAwards)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ScoreStepBtn(
+                    if (rollCount > 0) "Roll Stats ($rollCount)" else "Roll Stats",
+                    Modifier.weight(1f),
+                    onClick = onOpenStats,
+                )
+                ScoreStepBtn("Saved Games", Modifier.weight(1f), onClick = onOpenGames)
+            }
+            Spacer(modifier = Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -961,7 +1443,7 @@ private fun ScoreboardTableMenuOverlay(
                 ScoreStepBtn("Reset Scores", Modifier.weight(1f), onClick = onReset)
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             LightText(text = "GAME PRESET", variant = LightTextVariant.Detail, lighten = true)
             Spacer(modifier = Modifier.height(6.dp))
 
