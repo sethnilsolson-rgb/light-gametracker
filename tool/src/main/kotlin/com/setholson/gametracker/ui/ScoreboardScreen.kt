@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,12 +48,11 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -585,9 +582,26 @@ class ScoreboardScreen(
 
         var showQuickLogStrip by remember { mutableStateOf(false) }
 
-        val textFieldState = rememberTextFieldState("")
-        val keyboardOptionsFlow = rememberKeyboardOptions()
         val isNertzMode = state.gameName.contains("Nertz", ignoreCase = true)
+
+        fun launchEdit(action: ScoreboardEditAction, initialText: String) {
+            val title = when (action) {
+                is ScoreboardEditAction.RenamePlayer -> "Rename ${action.currentName}"
+                is ScoreboardEditAction.CustomDelta -> "Add/Sub Points (${action.playerName})"
+            }
+            viewModel.startEdit(action)
+            editText(
+                title = title,
+                text = initialText,
+                singleLine = true,
+                submitLabel = "Save",
+            ) { result ->
+                when (result) {
+                    is LightTextEditResult.Submitted -> viewModel.submitEdit(result.text)
+                    else -> viewModel.cancelEdit()
+                }
+            }
+        }
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -621,38 +635,16 @@ class ScoreboardScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .then(
-                        if (editAction == null) {
-                            Modifier.swipeToBack {
-                                when {
-                                    nertzPlayerId != null -> viewModel.openNertzCalc(null)
-                                    overlay != ScoreboardOverlay.NONE -> viewModel.setOverlay(ScoreboardOverlay.NONE)
-                                    showQuickLogStrip -> showQuickLogStrip = false
-                                    else -> goBack()
-                                }
-                            }
-                        } else {
-                            Modifier
-                        },
-                    ),
+                    .swipeToBack {
+                        when {
+                            nertzPlayerId != null -> viewModel.openNertzCalc(null)
+                            overlay != ScoreboardOverlay.NONE -> viewModel.setOverlay(ScoreboardOverlay.NONE)
+                            showQuickLogStrip -> showQuickLogStrip = false
+                            else -> goBack()
+                        }
+                    },
             ) {
-                if (editAction != null) {
-                    val title = when (val act = editAction) {
-                        is ScoreboardEditAction.RenamePlayer -> "Rename ${act.currentName}"
-                        is ScoreboardEditAction.CustomDelta -> "Add/Sub Points (${act.playerName})"
-                        null -> ""
-                    }
-                    LightTextInputEditor(
-                        title = title,
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitLabel = "Save",
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.submitEdit(seq.toString()) },
-                        onBack = { viewModel.cancelEdit() },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (state.isTableView) {
+                if (state.isTableView) {
                     // Tabletop Opposite-Facing Mode (2-6 players facing outward around the table)
                     val dividerColor = content.copy(alpha = 0.28f)
                     val topCount = state.players.size / 2
@@ -704,16 +696,16 @@ class ScoreboardScreen(
                                         if (isNertzMode) {
                                             viewModel.openNertzCalc(player.id)
                                         } else {
-                                            textFieldState.setTextAndPlaceCursorAtEnd("")
-                                            viewModel.startEdit(
+                                            launchEdit(
                                                 ScoreboardEditAction.CustomDelta(player.id, player.name),
+                                                "",
                                             )
                                         }
                                     },
                                     onRename = {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startEdit(
+                                        launchEdit(
                                             ScoreboardEditAction.RenamePlayer(player.id, player.name),
+                                            player.name,
                                         )
                                     },
                                     modifier = Modifier
@@ -852,16 +844,16 @@ class ScoreboardScreen(
                                         if (isNertzMode) {
                                             viewModel.openNertzCalc(player.id)
                                         } else {
-                                            textFieldState.setTextAndPlaceCursorAtEnd("")
-                                            viewModel.startEdit(
+                                            launchEdit(
                                                 ScoreboardEditAction.CustomDelta(player.id, player.name),
+                                                "",
                                             )
                                         }
                                     },
                                     onRename = {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startEdit(
+                                        launchEdit(
                                             ScoreboardEditAction.RenamePlayer(player.id, player.name),
+                                            player.name,
                                         )
                                     },
                                     modifier = Modifier
@@ -987,9 +979,9 @@ class ScoreboardScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .lightClickable {
-                                                    textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                                    viewModel.startEdit(
+                                                    launchEdit(
                                                         ScoreboardEditAction.RenamePlayer(player.id, player.name),
+                                                        player.name,
                                                     )
                                                 },
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1089,9 +1081,9 @@ class ScoreboardScreen(
                                                 viewModel.adjustScore(player.id, 1)
                                             }
                                             ScoreStepBtn("±N", Modifier.weight(0.9f)) {
-                                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                                viewModel.startEdit(
+                                                launchEdit(
                                                     ScoreboardEditAction.CustomDelta(player.id, player.name),
+                                                    "",
                                                 )
                                             }
                                         } else {
@@ -1112,9 +1104,9 @@ class ScoreboardScreen(
                                                 viewModel.adjustScore(player.id, 5)
                                             }
                                             ScoreStepBtn("±N", Modifier.weight(1f)) {
-                                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                                viewModel.startEdit(
+                                                launchEdit(
                                                     ScoreboardEditAction.CustomDelta(player.id, player.name),
+                                                    "",
                                                 )
                                             }
                                         }

@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,12 +46,11 @@ import com.thelightphone.sdk.LightVibrationWaveform
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -332,19 +329,34 @@ class MoodSwingsScreen(
         amplitudes = vibrationAmplitudesOf(180, 0, 220),
     )
 
+    private fun launchEdit(action: MoodSwingsEditAction, initialText: String) {
+        val title = when (action) {
+            is MoodSwingsEditAction.RenamePlayer -> "Rename ${action.currentName}"
+            is MoodSwingsEditAction.SetRoundScore -> "${action.playerName} Score"
+        }
+        viewModel.startEdit(action)
+        editText(
+            title = title,
+            text = initialText,
+            singleLine = true,
+            submitLabel = "Save",
+        ) { result ->
+            when (result) {
+                is LightTextEditResult.Submitted -> viewModel.submitEdit(result.text)
+                else -> viewModel.cancelEdit()
+            }
+        }
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val state by viewModel.state.collectAsState()
         val canUndo by viewModel.canUndo.collectAsState()
-        val editAction by viewModel.editAction.collectAsState()
         val showMenu by viewModel.showMenu.collectAsState()
         val tableBanner by viewModel.tableBanner.collectAsState()
         val deltas by viewModel.deltas.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
-
-        val textFieldState = rememberTextFieldState("")
-        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -355,33 +367,11 @@ class MoodSwingsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .then(
-                        if (editAction == null) {
-                            Modifier.swipeToBack {
-                                if (showMenu) viewModel.setShowMenu(false) else goBack()
-                            }
-                        } else {
-                            Modifier
-                        },
-                    ),
+                    .swipeToBack {
+                        if (showMenu) viewModel.setShowMenu(false) else goBack()
+                    },
             ) {
-                if (editAction != null) {
-                    val title = when (val act = editAction) {
-                        is MoodSwingsEditAction.RenamePlayer -> "Rename ${act.currentName}"
-                        is MoodSwingsEditAction.SetRoundScore -> "${act.playerName} Score"
-                        null -> ""
-                    }
-                    LightTextInputEditor(
-                        title = title,
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitLabel = "Save",
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.submitEdit(seq.toString()) },
-                        onBack = { viewModel.cancelEdit() },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (state.isTableView) {
+                if (state.isTableView) {
                     // Tabletop Opposite-Facing Mode (like MTG)
                     val dividerColor = content.copy(alpha = 0.28f)
                     val topCount = state.players.size / 2
@@ -424,9 +414,9 @@ class MoodSwingsScreen(
                                         viewModel.setFirstPlayer(localIdx)
                                     },
                                     onRename = {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startEdit(
+                                        launchEdit(
                                             MoodSwingsEditAction.RenamePlayer(player.id, player.name),
+                                            player.name,
                                         )
                                     },
                                     modifier = Modifier
@@ -491,9 +481,9 @@ class MoodSwingsScreen(
                                         viewModel.setFirstPlayer(globalIdx)
                                     },
                                     onRename = {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startEdit(
+                                        launchEdit(
                                             MoodSwingsEditAction.RenamePlayer(player.id, player.name),
+                                            player.name,
                                         )
                                     },
                                     modifier = Modifier
@@ -689,11 +679,11 @@ class MoodSwingsScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .lightClickable {
-                                                    textFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                                    viewModel.startEdit(
-                                                        MoodSwingsEditAction.RenamePlayer(player.id, player.name),
-                                                    )
-                                                },
+                                                launchEdit(
+                                                    MoodSwingsEditAction.RenamePlayer(player.id, player.name),
+                                                    player.name,
+                                                )
+                                            },
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             LightText(
@@ -747,11 +737,9 @@ class MoodSwingsScreen(
                                                 viewModel.adjustRoundScore(player.id, 3)
                                             }
                                             MoodBtn("Set", Modifier.weight(1f)) {
-                                                textFieldState.setTextAndPlaceCursorAtEnd(
-                                                    if (player.currentRoundScore > 0) "${player.currentRoundScore}" else "",
-                                                )
-                                                viewModel.startEdit(
+                                                launchEdit(
                                                     MoodSwingsEditAction.SetRoundScore(player.id, player.name),
+                                                    if (player.currentRoundScore > 0) "${player.currentRoundScore}" else "",
                                                 )
                                             }
                                         }

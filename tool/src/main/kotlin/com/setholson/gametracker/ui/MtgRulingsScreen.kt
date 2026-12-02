@@ -13,8 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,13 +34,12 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextField
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -293,11 +290,31 @@ class MtgRulingsScreen(
         super.onAppPause()
     }
 
+    private fun launchEditor(purpose: EditorPurpose, initialText: String) {
+        val title = when (purpose) {
+            EditorPurpose.LOOKUP_CARD -> "Lookup MTG Card"
+            EditorPurpose.PICK_CARD_A -> "Select Card A"
+            EditorPurpose.PICK_CARD_B -> "Select Card B"
+            EditorPurpose.FILTER_GUIDE -> "Filter Rules Guide"
+        }
+        viewModel.openEditor(purpose)
+        editText(
+            title = title,
+            text = initialText,
+            singleLine = true,
+            submitIcon = LightIcons.SEARCH,
+        ) { result ->
+            when (result) {
+                is LightTextEditResult.Submitted -> viewModel.submitEditorText(result.text)
+                else -> viewModel.closeEditor()
+            }
+        }
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val tab by viewModel.tab.collectAsState()
-        val editorPurpose by viewModel.editorPurpose.collectAsState()
         val searchQuery by viewModel.searchQuery.collectAsState()
         val suggestions by viewModel.suggestions.collectAsState()
         val isLoading by viewModel.isLoading.collectAsState()
@@ -310,38 +327,14 @@ class MtgRulingsScreen(
         val expandedTopicId by viewModel.expandedTopicId.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
 
-        val textFieldState = rememberTextFieldState("")
-        val keyboardOptionsFlow = rememberKeyboardOptions()
-
         LightTheme(colors = themeColors) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
-                    .swipeToBack {
-                        if (editorPurpose != null) viewModel.closeEditor() else goBack()
-                    },
+                    .swipeToBack { goBack() },
             ) {
-                if (editorPurpose != null) {
-                    val title = when (editorPurpose) {
-                        EditorPurpose.LOOKUP_CARD -> "Lookup MTG Card"
-                        EditorPurpose.PICK_CARD_A -> "Select Card A"
-                        EditorPurpose.PICK_CARD_B -> "Select Card B"
-                        EditorPurpose.FILTER_GUIDE -> "Filter Rules Guide"
-                        null -> ""
-                    }
-                    LightTextInputEditor(
-                        title = title,
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.submitEditorText(seq.toString()) },
-                        onBack = { viewModel.closeEditor() },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
                         BatteryTopBar(
                             isForeground = isForeground,
                             leftButton = LightBarButton.LightIcon(
@@ -399,8 +392,7 @@ class MtgRulingsScreen(
                                 recentCards = recentCards,
                                 expandedTopicId = expandedTopicId,
                                 onOpenSearch = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd(searchQuery)
-                                    viewModel.openEditor(EditorPurpose.LOOKUP_CARD)
+                                    launchEditor(EditorPurpose.LOOKUP_CARD, searchQuery)
                                 },
                                 onPickSuggestion = { name -> viewModel.pickSuggestion(name) },
                                 onOpenCached = { card -> viewModel.openCachedCard(card) },
@@ -422,12 +414,10 @@ class MtgRulingsScreen(
                                 suggestions = suggestions,
                                 expandedTopicId = expandedTopicId,
                                 onPickA = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd(cardA?.name.orEmpty())
-                                    viewModel.openEditor(EditorPurpose.PICK_CARD_A)
+                                    launchEditor(EditorPurpose.PICK_CARD_A, cardA?.name.orEmpty())
                                 },
                                 onPickB = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd(cardB?.name.orEmpty())
-                                    viewModel.openEditor(EditorPurpose.PICK_CARD_B)
+                                    launchEditor(EditorPurpose.PICK_CARD_B, cardB?.name.orEmpty())
                                 },
                                 onPickSuggestion = { name -> viewModel.pickSuggestion(name) },
                                 onDismissSuggestions = { viewModel.dismissSuggestions() },
@@ -443,8 +433,7 @@ class MtgRulingsScreen(
                                 guideQuery = guideQuery,
                                 expandedTopicId = expandedTopicId,
                                 onOpenFilter = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd(guideQuery)
-                                    viewModel.openEditor(EditorPurpose.FILTER_GUIDE)
+                                    launchEditor(EditorPurpose.FILTER_GUIDE, guideQuery)
                                 },
                                 onClearFilter = { viewModel.submitEditorText("") },
                                 onToggleTopic = { id -> viewModel.toggleTopic(id) },
@@ -454,7 +443,6 @@ class MtgRulingsScreen(
                             )
                         }
                     }
-                }
             }
         }
     }

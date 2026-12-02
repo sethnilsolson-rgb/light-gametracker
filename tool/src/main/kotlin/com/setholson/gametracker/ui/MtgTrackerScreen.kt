@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,11 +43,10 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -410,6 +407,19 @@ class MtgTrackerScreen(
         super.onAppPause()
     }
 
+    private fun launchRenamePlayer(playerId: Int, currentName: String) {
+        editText(
+            title = "Name $currentName",
+            text = currentName,
+            singleLine = true,
+            submitIcon = LightIcons.ACCEPT,
+        ) { result ->
+            if (result is LightTextEditResult.Submitted) {
+                viewModel.renamePlayer(playerId, result.text)
+            }
+        }
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
@@ -417,16 +427,12 @@ class MtgTrackerScreen(
         val deltas by viewModel.deltas.collectAsState()
         val showMenu by viewModel.showMenu.collectAsState()
         val cmdModalPlayerId by viewModel.commanderModalPlayerId.collectAsState()
-        val renamingPlayerId by viewModel.renamingPlayerId.collectAsState()
         val cmdDeductsLife by viewModel.cmdDeductsLife.collectAsState()
         val pickingHighlightId by viewModel.pickingHighlightPlayerId.collectAsState()
         val statusBanner by viewModel.statusBanner.collectAsState()
         val canUndo by viewModel.canUndo.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val haptics = LocalHapticFeedback.current
-
-        val renameFieldState = rememberTextFieldState("")
-        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -435,27 +441,13 @@ class MtgTrackerScreen(
                     .background(LightThemeTokens.colors.background)
                     .swipeToBack(sideOnly = true, edgeThresholdPx = 110f) {
                         when {
-                            renamingPlayerId != null -> viewModel.startRenamingPlayer(null)
                             cmdModalPlayerId != null -> viewModel.openCommanderModal(null)
                             showMenu -> viewModel.setShowMenu(false)
                             else -> goBack()
                         }
                     },
             ) {
-                if (renamingPlayerId != null) {
-                    val target = state.players.find { it.id == renamingPlayerId }
-                    LightTextInputEditor(
-                        title = "Name ${target?.name ?: "Player"}",
-                        state = renameFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.ACCEPT,
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.renamePlayer(renamingPlayerId!!, seq.toString()) },
-                        onBack = { viewModel.startRenamingPlayer(null) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    val dividerColor = LightThemeTokens.colors.content.copy(alpha = 0.28f)
+                val dividerColor = LightThemeTokens.colors.content.copy(alpha = 0.28f)
                     val players = state.players
                     val bottomCount = when (players.size) {
                         2 -> 1
@@ -518,8 +510,7 @@ class MtgTrackerScreen(
                                     },
                                     onOpenCmd = { viewModel.openCommanderModal(player.id) },
                                     onRename = {
-                                        renameFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startRenamingPlayer(player.id)
+                                        launchRenamePlayer(player.id, player.name)
                                     },
                                     modifier = Modifier
                                         .weight(1f)
@@ -595,8 +586,7 @@ class MtgTrackerScreen(
                                     },
                                     onOpenCmd = { viewModel.openCommanderModal(player.id) },
                                     onRename = {
-                                        renameFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                        viewModel.startRenamingPlayer(player.id)
+                                        launchRenamePlayer(player.id, player.name)
                                     },
                                     modifier = Modifier
                                         .weight(1f)
@@ -628,8 +618,7 @@ class MtgTrackerScreen(
                             onToggleDayNight = { viewModel.toggleShowDayNight() },
                             onRenamePlayer = { player ->
                                 viewModel.setShowMenu(false)
-                                renameFieldState.setTextAndPlaceCursorAtEnd(player.name)
-                                viewModel.startRenamingPlayer(player.id)
+                                launchRenamePlayer(player.id, player.name)
                             },
                             onUndo = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -675,7 +664,6 @@ class MtgTrackerScreen(
                             )
                         }
                     }
-                }
             }
         }
     }
