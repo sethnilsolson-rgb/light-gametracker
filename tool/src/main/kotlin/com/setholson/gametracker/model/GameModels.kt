@@ -218,6 +218,91 @@ enum class ChessClockPreset(
     RAPID_15_10("15+10", 900, 10),
 }
 
+enum class QuickGameTargetKind {
+    MOOD_SWINGS,
+    SCOREBOARD_PRESET,
+    DICE_COIN,
+    MTG_RULINGS,
+}
+
+data class QuickGameShortcut(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val kind: QuickGameTargetKind,
+    val preset: ScoreboardPreset? = null,
+) {
+    companion object {
+        val DEFAULT_SLOT_1_ID = "preset:${ScoreboardPreset.CATAN.name}"
+        val DEFAULT_SLOT_2_ID = "mood_swings"
+
+        fun allOptions(): List<QuickGameShortcut> = buildList {
+            add(
+                QuickGameShortcut(
+                    id = "mood_swings",
+                    title = "Mood Swings",
+                    subtitle = "2–4P or 2v2 · First to 3",
+                    kind = QuickGameTargetKind.MOOD_SWINGS,
+                )
+            )
+            val orderedPresets = listOf(
+                ScoreboardPreset.CATAN,
+                ScoreboardPreset.NERTZ,
+                ScoreboardPreset.TICKET_TO_RIDE,
+                ScoreboardPreset.YAHTZEE,
+            ) + ScoreboardPreset.entries.filter {
+                it !in listOf(
+                    ScoreboardPreset.CATAN,
+                    ScoreboardPreset.NERTZ,
+                    ScoreboardPreset.TICKET_TO_RIDE,
+                    ScoreboardPreset.YAHTZEE,
+                    ScoreboardPreset.FREE,
+                )
+            } + ScoreboardPreset.FREE
+
+            orderedPresets.forEach { preset ->
+                val details = buildList {
+                    preset.targetScore?.let { add("Goal $it") }
+                    if (preset.lowestWins) add("Low wins")
+                    add(preset.defaultDice.label)
+                }.joinToString(" · ")
+                add(
+                    QuickGameShortcut(
+                        id = "preset:${preset.name}",
+                        title = preset.label,
+                        subtitle = details,
+                        kind = QuickGameTargetKind.SCOREBOARD_PRESET,
+                        preset = preset,
+                    )
+                )
+            }
+            add(
+                QuickGameShortcut(
+                    id = "dice_coin",
+                    title = "Dice & Coin",
+                    subtitle = "Coin flip, D4–D20 & first player",
+                    kind = QuickGameTargetKind.DICE_COIN,
+                )
+            )
+            add(
+                QuickGameShortcut(
+                    id = "mtg_rulings",
+                    title = "MTG Rulings",
+                    subtitle = "Card text & interactions",
+                    kind = QuickGameTargetKind.MTG_RULINGS,
+                )
+            )
+        }
+
+        fun resolve(id: String?, fallbackId: String): QuickGameShortcut {
+            val all = allOptions()
+            return all.firstOrNull { it.id == id }
+                ?: all.firstOrNull { it.id == fallbackId }
+                ?: all.first()
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Mood Swings (2-4 Players or 2v2 Teams, First to 3 Round Wins)
 // -----------------------------------------------------------------------------

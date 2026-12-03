@@ -1,24 +1,35 @@
 package com.setholson.gametracker.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.gametracker.data.GameRepository
 import com.setholson.gametracker.db.GameDatabase
 import com.setholson.gametracker.model.MoodSwingsState
 import com.setholson.gametracker.model.MtgTableState
+import com.setholson.gametracker.model.QuickGameShortcut
+import com.setholson.gametracker.model.QuickGameTargetKind
 import com.setholson.gametracker.model.SavedScoreboardSession
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
@@ -26,7 +37,6 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
@@ -53,6 +63,16 @@ class HomeViewModel(
     private val _latestScoreboard = MutableStateFlow<SavedScoreboardSession?>(null)
     val latestScoreboard: StateFlow<SavedScoreboardSession?> = _latestScoreboard.asStateFlow()
 
+    private val _quickRow1 = MutableStateFlow(
+        QuickGameShortcut.resolve(null, QuickGameShortcut.DEFAULT_SLOT_1_ID)
+    )
+    val quickRow1: StateFlow<QuickGameShortcut> = _quickRow1.asStateFlow()
+
+    private val _quickRow2 = MutableStateFlow(
+        QuickGameShortcut.resolve(null, QuickGameShortcut.DEFAULT_SLOT_2_ID)
+    )
+    val quickRow2: StateFlow<QuickGameShortcut> = _quickRow2.asStateFlow()
+
     private var appliedDefaultOledDark = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -68,6 +88,8 @@ class HomeViewModel(
             _latestScoreboard.value = sessions.firstOrNull { s ->
                 !s.isFinished && (s.rolls.isNotEmpty() || s.state.players.any { it.score != 0 })
             }
+            _quickRow1.value = repository.loadQuickRowShortcut(1)
+            _quickRow2.value = repository.loadQuickRowShortcut(2)
         }
     }
 }
@@ -108,13 +130,34 @@ class HomeScreen(
         super.onAppPause()
     }
 
+    private fun openQuickShortcut(shortcut: QuickGameShortcut) {
+        when (shortcut.kind) {
+            QuickGameTargetKind.MOOD_SWINGS -> {
+                navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+            }
+            QuickGameTargetKind.SCOREBOARD_PRESET -> {
+                val preset = shortcut.preset ?: return
+                navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = preset) })
+            }
+            QuickGameTargetKind.DICE_COIN -> {
+                navigateTo(screenFactory = { act -> DiceCoinScreen(act) })
+            }
+            QuickGameTargetKind.MTG_RULINGS -> {
+                navigateTo(screenFactory = { act -> MtgRulingsScreen(act) })
+            }
+        }
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val savedMtg by viewModel.savedMtg.collectAsState()
         val savedMoodSwings by viewModel.savedMoodSwings.collectAsState()
         val latestScoreboard by viewModel.latestScoreboard.collectAsState()
+        val quickRow1 by viewModel.quickRow1.collectAsState()
+        val quickRow2 by viewModel.quickRow2.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
+        val haptic = LocalHapticFeedback.current
 
         val activeMtg = savedMtg?.takeIf { m ->
             m.players.any { it.life != m.startingLife }
@@ -125,6 +168,7 @@ class HomeScreen(
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
+            val dividerColor = content.copy(alpha = 0.16f)
             val sidePad = 1.5f.gridUnitsAsDp()
 
             Box(
@@ -136,154 +180,247 @@ class HomeScreen(
                     BatteryTopBar(
                         isForeground = isForeground,
                         center = LightTopBarCenter.Text("Game Tracker"),
-                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+                        modifier = Modifier.padding(bottom = 2.dp),
                     )
 
-                    LightScrollView(
+                    // Exact 7-row, zero-scroll clean-line Home matching Gospel Library / E-Reader / Journal
+                    Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(start = sidePad),
+                            .padding(horizontal = sidePad),
                     ) {
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        // Active Resume shortcut if a non-MTG game is mid-session (MTG itself already resumes on tap)
-                        if (latestScoreboard != null) {
-                            val sess = latestScoreboard!!
-                            val summary = sess.state.players.joinToString(" · ") { "${it.name.take(7)} ${it.score}" }
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(end = sidePad, top = 6.dp, bottom = 12.dp)
-                                    .lightClickable {
+                        // Row 1: Return to Game (if active) OR Start Game (opens quick game list)
+                        when {
+                            latestScoreboard != null -> {
+                                val sess = latestScoreboard!!
+                                val summary = sess.state.players.joinToString(" · ") {
+                                    "${it.name.take(7)} ${it.score}"
+                                }
+                                HomeCompactRow(
+                                    topKicker = "RETURN TO GAME",
+                                    title = sess.gameName,
+                                    subtitle = summary,
+                                    trailing = "\u2192",
+                                    onClick = {
                                         navigateTo(screenFactory = { act ->
                                             ScoreboardScreen(act, initialSessionId = sess.id)
                                         })
                                     },
-                            ) {
-                                LightText(
-                                    text = "CONTINUE",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(bottom = 2.dp),
-                                )
-                                LightText(
-                                    text = sess.gameName,
-                                    variant = LightTextVariant.Subheading,
-                                )
-                                LightText(
-                                    text = summary,
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(top = 2.dp),
+                                    modifier = Modifier.weight(1.1f),
                                 )
                             }
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = content.copy(alpha = 0.2f),
-                                modifier = Modifier.padding(end = sidePad),
-                            )
-                        } else if (activeMoodSwings != null) {
-                            val summary = activeMoodSwings.players.joinToString(" · ") {
-                                "${it.name.take(8)} ${it.roundWins}W"
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(end = sidePad, top = 6.dp, bottom = 12.dp)
-                                    .lightClickable {
+                            activeMoodSwings != null -> {
+                                val summary = activeMoodSwings.players.joinToString(" · ") {
+                                    "${it.name.take(8)} ${it.roundWins}W"
+                                }
+                                HomeCompactRow(
+                                    topKicker = "RETURN TO GAME · R${activeMoodSwings.roundNumber}",
+                                    title = "Mood Swings",
+                                    subtitle = summary,
+                                    trailing = "\u2192",
+                                    onClick = {
                                         navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
                                     },
-                            ) {
-                                LightText(
-                                    text = "CONTINUE · R${activeMoodSwings.roundNumber}",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(bottom = 2.dp),
-                                )
-                                LightText(
-                                    text = "Mood Swings",
-                                    variant = LightTextVariant.Subheading,
-                                )
-                                LightText(
-                                    text = summary,
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(top = 2.dp),
+                                    modifier = Modifier.weight(1.1f),
                                 )
                             }
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = content.copy(alpha = 0.2f),
-                                modifier = Modifier.padding(end = sidePad),
-                            )
+                            activeMtg != null -> {
+                                val summary = activeMtg.players.joinToString(" · ") {
+                                    "${it.name.take(7)} ${it.life}"
+                                }
+                                HomeCompactRow(
+                                    topKicker = "RETURN TO GAME",
+                                    title = "Magic (${activeMtg.playerCount}P)",
+                                    subtitle = summary,
+                                    trailing = "\u2192",
+                                    onClick = {
+                                        navigateTo(screenFactory = { act ->
+                                            MtgTrackerScreen(act, presetPlayers = null, presetLife = null)
+                                        })
+                                    },
+                                    modifier = Modifier.weight(1.1f),
+                                )
+                            }
+                            else -> {
+                                HomeCompactRow(
+                                    topKicker = null,
+                                    title = "Start Game",
+                                    subtitle = null,
+                                    trailing = "Pick a game \u2192",
+                                    onClick = {
+                                        navigateTo(screenFactory = { act -> StartGameScreen(act) })
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
 
-                        // 1. Magic
-                        val magicSubtitle = activeMtg?.let { m ->
-                            m.players.joinToString(" · ") { "${it.name.take(7)} ${it.life}" }
-                        } ?: "Life counter · 2–6 players"
-                        HubRow(
+                        // Row 2: Magic
+                        val magicTrailing = activeMtg?.let { "${it.playerCount}P active" } ?: "2–6P life"
+                        HomeCompactRow(
+                            topKicker = null,
                             title = "Magic",
-                            subtitle = magicSubtitle,
-                            badge = activeMtg?.let { "${it.playerCount}P" },
+                            subtitle = null,
+                            trailing = magicTrailing,
                             onClick = {
                                 navigateTo(screenFactory = { act ->
                                     MtgTrackerScreen(act, presetPlayers = null, presetLife = null)
                                 })
                             },
-                            modifier = Modifier.padding(end = sidePad),
+                            modifier = Modifier.weight(1f),
                         )
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = content.copy(alpha = 0.16f),
-                            modifier = Modifier.padding(end = sidePad),
-                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
 
-                        // 2. Other Games (Mood Swings, Catan, Nertz, Ticket to Ride, Yahtzee, etc.)
-                        HubRow(
-                            title = "Other Games",
-                            subtitle = "Mood Swings, Catan, Nertz & more",
+                        // Row 3: Wildcard Quick Row #1 (tap to play, hold to customize)
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = quickRow1.title,
+                            subtitle = null,
+                            trailing = "Hold to edit",
+                            onClick = { openQuickShortcut(quickRow1) },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                navigateTo(screenFactory = { act ->
+                                    QuickRowPickerScreen(act, slot = 1)
+                                })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                        // Row 4: Wildcard Quick Row #2 (tap to play, hold to customize)
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = quickRow2.title,
+                            subtitle = null,
+                            trailing = "Hold to edit",
+                            onClick = { openQuickShortcut(quickRow2) },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                navigateTo(screenFactory = { act ->
+                                    QuickRowPickerScreen(act, slot = 2)
+                                })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                        // Row 5: More Games
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = "More Games",
+                            subtitle = null,
+                            trailing = "All games \u2192",
                             onClick = {
                                 navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
                             },
-                            modifier = Modifier.padding(end = sidePad),
+                            modifier = Modifier.weight(1f),
                         )
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = content.copy(alpha = 0.16f),
-                            modifier = Modifier.padding(end = sidePad),
-                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
 
-                        // 3. Chess Clock
-                        HubRow(
+                        // Row 6: Chess Clock
+                        HomeCompactRow(
+                            topKicker = null,
                             title = "Chess Clock",
-                            subtitle = "2-player tap timer",
+                            subtitle = null,
+                            trailing = "2P timer",
                             onClick = {
                                 navigateTo(screenFactory = { act -> ChessClockScreen(act) })
                             },
-                            modifier = Modifier.padding(end = sidePad),
+                            modifier = Modifier.weight(1f),
                         )
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = content.copy(alpha = 0.16f),
-                            modifier = Modifier.padding(end = sidePad),
-                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
 
-                        // 4. More (MTG Rulings, Dice & Coin, Roll Stats History, Theme)
-                        HubRow(
+                        // Row 7: More
+                        HomeCompactRow(
+                            topKicker = null,
                             title = "More",
-                            subtitle = "Rulings · Dice · Stats · Display",
+                            subtitle = null,
+                            trailing = "Rulings · Dice · Quick Rows",
                             onClick = {
                                 navigateTo(screenFactory = { act -> MoreToolsScreen(act) })
                             },
-                            modifier = Modifier.padding(end = sidePad),
+                            modifier = Modifier.weight(1f),
                         )
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun HomeCompactRow(
+    title: String,
+    topKicker: String?,
+    subtitle: String?,
+    trailing: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+) {
+    val clickModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            interactionSource = null,
+            indication = null,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+    } else {
+        Modifier.lightClickable(onClick = onClick)
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(clickModifier),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            if (!topKicker.isNullOrBlank()) {
+                LightText(
+                    text = topKicker,
+                    variant = LightTextVariant.Superfine,
+                    lighten = true,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            LightText(
+                text = title,
+                variant = LightTextVariant.Paragraph,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                LightText(
+                    text = subtitle,
+                    variant = LightTextVariant.Superfine,
+                    lighten = true,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 1.dp),
+                )
+            }
+        }
+        if (!trailing.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(8.dp))
+            LightText(
+                text = trailing,
+                variant = LightTextVariant.Superfine,
+                lighten = true,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

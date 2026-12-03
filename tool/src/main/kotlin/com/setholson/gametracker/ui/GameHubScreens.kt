@@ -299,7 +299,220 @@ class OtherGamesScreen(
 }
 
 // -----------------------------------------------------------------------------
-// More Hub (MTG Card & Rulings, Standalone Dice & Coin, Roll Stats, Display Theme)
+// Start Game Screen (Clean single-page picker with "More" at bottom)
+// -----------------------------------------------------------------------------
+
+class StartGameScreen(
+    sealedActivity: SealedLightActivity,
+) : SimpleLightScreen<Unit>(sealedActivity) {
+
+    @Composable
+    override fun Content() {
+        val themeColors by LightThemeController.colors.collectAsState()
+
+        LightTheme(colors = themeColors) {
+            val content = LightThemeTokens.colors.content
+            val dividerColor = content.copy(alpha = 0.16f)
+            val sidePad = 1.5f.gridUnitsAsDp()
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(LightThemeTokens.colors.background)
+                    .swipeToBack { goBack() },
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    BatteryTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        center = LightTopBarCenter.Text("Start Game"),
+                        modifier = Modifier.padding(bottom = 2.dp),
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = sidePad),
+                    ) {
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = "Magic",
+                            subtitle = null,
+                            trailing = "2–6P life",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    MtgTrackerScreen(act, presetPlayers = null, presetLife = null)
+                                })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = "Mood Swings",
+                            subtitle = null,
+                            trailing = "2–4P or 2v2",
+                            onClick = {
+                                navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                        val featuredPresets = listOf(
+                            ScoreboardPreset.CATAN to "Goal 10 · 2d6",
+                            ScoreboardPreset.NERTZ to "Goal 100",
+                            ScoreboardPreset.TICKET_TO_RIDE to "Routes",
+                            ScoreboardPreset.YAHTZEE to "5d6",
+                        )
+                        featuredPresets.forEach { (preset, note) ->
+                            HomeCompactRow(
+                                topKicker = null,
+                                title = preset.label,
+                                subtitle = null,
+                                trailing = note,
+                                onClick = {
+                                    navigateTo(screenFactory = { act ->
+                                        ScoreboardScreen(act, initialPreset = preset)
+                                    })
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                        }
+
+                        HomeCompactRow(
+                            topKicker = null,
+                            title = "More",
+                            subtitle = null,
+                            trailing = "All ${ScoreboardPreset.entries.size} games \u2192",
+                            onClick = {
+                                navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Quick Row Picker (Customize Wildcard Slot #1 or #2)
+// -----------------------------------------------------------------------------
+
+class QuickRowPickerViewModel(
+    private val repository: GameRepository,
+    private val slot: Int,
+) : LightViewModel<Unit>() {
+
+    private val _selectedId = MutableStateFlow("")
+    val selectedId: StateFlow<String> = _selectedId.asStateFlow()
+
+    override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
+        super.onScreenShow(screen)
+        viewModelScope.launch {
+            _selectedId.value = repository.loadQuickRowShortcut(slot).id
+        }
+    }
+
+    fun selectShortcut(shortcutId: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            repository.saveQuickRowShortcut(slot, shortcutId)
+            _selectedId.value = shortcutId
+            onDone()
+        }
+    }
+}
+
+class QuickRowPickerScreen(
+    sealedActivity: SealedLightActivity,
+    private val slot: Int,
+) : LightScreen<Unit, QuickRowPickerViewModel>(sealedActivity) {
+
+    private val repository = GameRepository.getInstance {
+        lightContext.buildDatabase(
+            GameDatabase::class.java,
+            GameRepository.DATABASE_NAME,
+        ) {
+            fallbackToDestructiveMigration(true)
+        }
+    }
+
+    override val viewModelClass: Class<QuickRowPickerViewModel>
+        get() = QuickRowPickerViewModel::class.java
+
+    override fun createViewModel() = QuickRowPickerViewModel(repository, slot)
+
+    @Composable
+    override fun Content() {
+        val themeColors by LightThemeController.colors.collectAsState()
+        val selectedId by viewModel.selectedId.collectAsState()
+        val options = com.setholson.gametracker.model.QuickGameShortcut.allOptions()
+
+        LightTheme(colors = themeColors) {
+            val content = LightThemeTokens.colors.content
+            val sidePad = 1.5f.gridUnitsAsDp()
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(LightThemeTokens.colors.background)
+                    .swipeToBack { goBack() },
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    BatteryTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        center = LightTopBarCenter.Text("Quick Row $slot"),
+                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+                    )
+
+                    LightScrollView(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(start = sidePad),
+                    ) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        options.forEachIndexed { idx, opt ->
+                            val isSelected = opt.id == selectedId
+                            HubRow(
+                                title = opt.title,
+                                subtitle = opt.subtitle,
+                                badge = if (isSelected) "Active" else null,
+                                onClick = {
+                                    viewModel.selectShortcut(opt.id) { goBack() }
+                                },
+                                modifier = Modifier.padding(end = sidePad),
+                            )
+                            if (idx < options.lastIndex) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = content.copy(alpha = 0.14f),
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// More Hub (MTG Card & Rulings, Standalone Dice & Coin, Roll Stats, Quick Rows, Display)
 // -----------------------------------------------------------------------------
 
 class MoreToolsViewModel(
@@ -315,6 +528,12 @@ class MoreToolsViewModel(
     private val _savedGameCount = MutableStateFlow(0)
     val savedGameCount: StateFlow<Int> = _savedGameCount.asStateFlow()
 
+    private val _quickRow1Title = MutableStateFlow("Catan (10 VP)")
+    val quickRow1Title: StateFlow<String> = _quickRow1Title.asStateFlow()
+
+    private val _quickRow2Title = MutableStateFlow("Mood Swings")
+    val quickRow2Title: StateFlow<String> = _quickRow2Title.asStateFlow()
+
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         viewModelScope.launch {
@@ -322,6 +541,8 @@ class MoreToolsViewModel(
             val sessions = repository.listScoreboardSessions()
             _savedGameCount.value = sessions.size
             _totalLoggedRolls.value = sessions.sumOf { it.rolls.size }
+            _quickRow1Title.value = repository.loadQuickRowShortcut(1).title
+            _quickRow2Title.value = repository.loadQuickRowShortcut(2).title
         }
     }
 
@@ -375,6 +596,8 @@ class MoreToolsScreen(
         val cachedCardCount by viewModel.cachedCardCount.collectAsState()
         val totalLoggedRolls by viewModel.totalLoggedRolls.collectAsState()
         val savedGameCount by viewModel.savedGameCount.collectAsState()
+        val quickRow1Title by viewModel.quickRow1Title.collectAsState()
+        val quickRow2Title by viewModel.quickRow2Title.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val isDark = LightThemeController.isDarkTheme
 
@@ -450,6 +673,40 @@ class MoreToolsScreen(
                             onClick = {
                                 navigateTo(screenFactory = { act ->
                                     ScoreboardScreen(act, initialOverlay = ScoreboardOverlay.STATS_COMBINE)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        HubRow(
+                            title = "Quick Row 1",
+                            subtitle = quickRow1Title,
+                            badge = "Edit",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    QuickRowPickerScreen(act, slot = 1)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        HubRow(
+                            title = "Quick Row 2",
+                            subtitle = quickRow2Title,
+                            badge = "Edit",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    QuickRowPickerScreen(act, slot = 2)
                                 })
                             },
                             modifier = Modifier.padding(end = sidePad),

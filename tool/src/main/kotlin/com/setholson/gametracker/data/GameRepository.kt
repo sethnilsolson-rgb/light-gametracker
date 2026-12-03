@@ -7,6 +7,7 @@ import com.setholson.gametracker.model.MoodSwingsState
 import com.setholson.gametracker.model.MtgCardDetail
 import com.setholson.gametracker.model.MtgCardRuling
 import com.setholson.gametracker.model.MtgTableState
+import com.setholson.gametracker.model.QuickGameShortcut
 import com.setholson.gametracker.model.SavedScoreboardSession
 import com.setholson.gametracker.model.ScoreboardState
 import kotlinx.coroutines.Dispatchers
@@ -143,6 +144,20 @@ class GameRepository(
         }
     }
 
+    suspend fun loadQuickRowShortcut(slot: Int): QuickGameShortcut = withContext(Dispatchers.IO) {
+        val key = if (slot == 1) KEY_QUICK_ROW_1 else KEY_QUICK_ROW_2
+        val fallback = if (slot == 1) QuickGameShortcut.DEFAULT_SLOT_1_ID else QuickGameShortcut.DEFAULT_SLOT_2_ID
+        val stored = runCatching { database.gameDao().getStateJson(key) }.getOrNull()
+        QuickGameShortcut.resolve(stored, fallback)
+    }
+
+    suspend fun saveQuickRowShortcut(slot: Int, shortcutId: String) = withContext(Dispatchers.IO) {
+        val key = if (slot == 1) KEY_QUICK_ROW_1 else KEY_QUICK_ROW_2
+        runCatching {
+            database.gameDao().saveState(SavedGameStateEntity(key, shortcutId))
+        }
+    }
+
     // -------------------------------------------------------------------------
     // MTG Card & Official Rulings (Offline Cache First -> Scryfall On Demand)
     // -------------------------------------------------------------------------
@@ -207,6 +222,8 @@ class GameRepository(
         private const val KEY_SCOREBOARD_SESSION_INDEX = "scoreboard_sessions_index"
         private const val KEY_SCOREBOARD_ACTIVE_SESSION_ID = "scoreboard_active_session_id"
         private const val KEY_MOOD_SWINGS_STATE = "mood_swings_state"
+        private const val KEY_QUICK_ROW_1 = "home_quick_row_1"
+        private const val KEY_QUICK_ROW_2 = "home_quick_row_2"
 
         @Volatile
         private var instance: GameRepository? = null
