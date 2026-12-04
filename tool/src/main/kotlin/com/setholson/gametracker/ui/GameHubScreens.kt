@@ -306,9 +306,27 @@ class StartGameScreen(
     sealedActivity: SealedLightActivity,
 ) : SimpleLightScreen<Unit>(sealedActivity) {
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -328,6 +346,7 @@ class StartGameScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("Start Game"),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
 
@@ -446,14 +465,32 @@ class QuickRowPickerScreen(
         }
     }
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<QuickRowPickerViewModel>
         get() = QuickRowPickerViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = QuickRowPickerViewModel(repository, slot)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val selectedId by viewModel.selectedId.collectAsState()
         val options = com.setholson.gametracker.model.QuickGameShortcut.allOptions()
 
@@ -474,6 +511,7 @@ class QuickRowPickerScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("Quick Row $slot"),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
 
