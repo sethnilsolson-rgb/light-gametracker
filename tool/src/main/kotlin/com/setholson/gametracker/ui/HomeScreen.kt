@@ -145,6 +145,13 @@ class HomeScreen(
             QuickGameTargetKind.MTG_RULINGS -> {
                 navigateTo(screenFactory = { act -> MtgRulingsScreen(act) })
             }
+            QuickGameTargetKind.PASS_AND_PLAY_HUB -> {
+                navigateTo(screenFactory = { act -> PassAndPlayHubScreen(act) })
+            }
+            QuickGameTargetKind.PASS_AND_PLAY_GAME -> {
+                val game = shortcut.passAndPlayGame ?: return
+                navigateTo(screenFactory = { act -> createPassAndPlayScreen(act, game) })
+            }
         }
     }
 
@@ -312,7 +319,7 @@ class HomeScreen(
                             topKicker = null,
                             title = "More Games",
                             subtitle = null,
-                            trailing = "All games \u2192",
+                            trailing = "Pass & Play · All \u2192",
                             onClick = {
                                 navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
                             },

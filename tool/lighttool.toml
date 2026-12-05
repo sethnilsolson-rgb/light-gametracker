@@ -1,8 +1,8 @@
 [tool]
 id = "com.setholson.gametracker"
 label = "Game Tracker"
-versionCode = 12
-versionName = "1.5.2"
+versionCode = 13
+versionName = "1.6.0"
 permissions = ["android.permission.INTERNET"]
 capabilities = []
 # for the LightOS emulator, use the line below and build with -DlightSdk.allowAltServerPackage=true

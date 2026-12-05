@@ -239,9 +239,34 @@ class OtherGamesScreen(
                             Spacer(modifier = Modifier.height(14.dp))
                         }
 
+                        // Pass & Play Social Games (Play right on this phone)
+                        LightText(
+                            text = "PASS & PLAY",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
+                        )
+
+                        HubRow(
+                            title = "Pass & Play Games",
+                            subtitle = "Chess · Checkers · Mancala · Uno · +3",
+                            badge = "7",
+                            onClick = {
+                                navigateTo(screenFactory = { act -> PassAndPlayHubScreen(act) })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
                         // Start New Game List
                         LightText(
-                            text = "START NEW GAME",
+                            text = "SCOREBOARDS",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
@@ -372,6 +397,18 @@ class StartGameScreen(
 
                         HomeCompactRow(
                             topKicker = null,
+                            title = "Pass & Play",
+                            subtitle = null,
+                            trailing = "Chess · Uno · 7 games \u2192",
+                            onClick = {
+                                navigateTo(screenFactory = { act -> PassAndPlayHubScreen(act) })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                        HomeCompactRow(
+                            topKicker = null,
                             title = "Mood Swings",
                             subtitle = null,
                             trailing = "2–4P or 2v2",
@@ -386,7 +423,6 @@ class StartGameScreen(
                             ScoreboardPreset.CATAN to "Goal 10 · 2d6",
                             ScoreboardPreset.NERTZ to "Goal 100",
                             ScoreboardPreset.TICKET_TO_RIDE to "Routes",
-                            ScoreboardPreset.YAHTZEE to "5d6",
                         )
                         featuredPresets.forEach { (preset, note) ->
                             HomeCompactRow(

@@ -159,6 +159,26 @@ class GameRepository(
     }
 
     // -------------------------------------------------------------------------
+    // Generic Pass & Play Game State Persistence
+    // -------------------------------------------------------------------------
+
+    suspend fun loadRawState(key: String): String? = withContext(Dispatchers.IO) {
+        runCatching { database.gameDao().getStateJson(key) }.getOrNull()
+    }
+
+    suspend fun saveRawState(key: String, payload: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            database.gameDao().saveState(SavedGameStateEntity(key, payload))
+        }
+    }
+
+    suspend fun deleteRawState(key: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            database.gameDao().deleteState(key)
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // MTG Card & Official Rulings (Offline Cache First -> Scryfall On Demand)
     // -------------------------------------------------------------------------
 
