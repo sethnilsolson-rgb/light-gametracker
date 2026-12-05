@@ -218,28 +218,11 @@ enum class ChessClockPreset(
     RAPID_15_10("15+10", 900, 10),
 }
 
-enum class PassAndPlayGame(
-    val id: String,
-    val title: String,
-    val subtitle: String,
-    val playersBadge: String,
-) {
-    CHESS("chess", "Chess", "Full rules · Castling, en passant & flip", "2P"),
-    CHECKERS("checkers", "Checkers", "8×8 · Multi-jumps & kings", "2P"),
-    MANCALA("mancala", "Mancala", "Classic Kalah · Extra turns & captures", "2P"),
-    UNO("uno", "Uno", "Pass-to-reveal hands · 108-card deck", "2–6P"),
-    CONNECT_FOUR("connect_four", "Connect Four", "7×6 drop-disc grid · 4 in a row", "2P"),
-    DOTS_AND_BOXES("dots_and_boxes", "Dots & Boxes", "Claim lines & complete squares", "2–4P"),
-    WORD_IMPOSTER("word_imposter", "Word Imposter", "Secret word social deduction party game", "3–8P");
-}
-
 enum class QuickGameTargetKind {
     MOOD_SWINGS,
     SCOREBOARD_PRESET,
     DICE_COIN,
     MTG_RULINGS,
-    PASS_AND_PLAY_HUB,
-    PASS_AND_PLAY_GAME,
 }
 
 data class QuickGameShortcut(
@@ -248,32 +231,12 @@ data class QuickGameShortcut(
     val subtitle: String,
     val kind: QuickGameTargetKind,
     val preset: ScoreboardPreset? = null,
-    val passAndPlayGame: PassAndPlayGame? = null,
 ) {
     companion object {
         val DEFAULT_SLOT_1_ID = "preset:${ScoreboardPreset.CATAN.name}"
         val DEFAULT_SLOT_2_ID = "mood_swings"
 
         fun allOptions(): List<QuickGameShortcut> = buildList {
-            add(
-                QuickGameShortcut(
-                    id = "pass_and_play",
-                    title = "Pass & Play",
-                    subtitle = "Chess, Checkers, Mancala, Uno & more",
-                    kind = QuickGameTargetKind.PASS_AND_PLAY_HUB,
-                )
-            )
-            PassAndPlayGame.entries.forEach { game ->
-                add(
-                    QuickGameShortcut(
-                        id = "pnp:${game.id}",
-                        title = game.title,
-                        subtitle = "${game.playersBadge} · ${game.subtitle}",
-                        kind = QuickGameTargetKind.PASS_AND_PLAY_GAME,
-                        passAndPlayGame = game,
-                    )
-                )
-            }
             add(
                 QuickGameShortcut(
                     id = "mood_swings",
