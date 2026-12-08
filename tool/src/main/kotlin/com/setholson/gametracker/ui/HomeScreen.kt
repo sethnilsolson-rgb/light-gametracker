@@ -188,7 +188,7 @@ class HomeScreen(
             ms.winnerId == null && (ms.roundNumber > 1 || ms.players.any { it.currentRoundScore > 0 })
         }
 
-        var wheelModeActive by remember { mutableStateOf(false) }
+        val wheelModeActive by WheelModeSession.active.collectAsState()
         var wheelIndex by remember { mutableIntStateOf(0) }
 
         LaunchedEffect(wheelModeActive) {
@@ -220,7 +220,7 @@ class HomeScreen(
         }
 
         fun activateWheelItem(item: WheelDialItem) {
-            wheelModeActive = false
+            // Stay in Wheel Mode across navigation!
             when (item.id) {
                 "resume_sb" -> latestScoreboard?.let { sess ->
                     navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialSessionId = sess.id) })
@@ -255,14 +255,8 @@ class HomeScreen(
                 }
             },
             onDoubleClick = {
-                if (wheelModeActive) wheelModeActive = false
-            },
-            onTripleClick = {
-                if (wheelModeActive) {
-                    wheelModeActive = false
-                } else {
+                if (WheelModeSession.toggle()) {
                     wheelIndex = 0
-                    wheelModeActive = true
                 }
             },
         )
@@ -453,13 +447,13 @@ class HomeScreen(
                 if (wheelModeActive) {
                     WheelModeScaffold(
                         title = "Game Tracker",
-                        stepHint = "WHEEL MODE · LAUNCH GAME",
+                        stepHint = "WHEEL MODE · 2× TO EXIT",
                         items = wheelItems,
                         selectedIndex = wheelIndex,
                         onSelectIndex = { wheelIndex = it },
                         onActivate = { activateWheelItem(it) },
-                        onBack = { wheelModeActive = false },
-                        onExit = { wheelModeActive = false },
+                        onBack = { WheelModeSession.set(false) },
+                        onExit = { WheelModeSession.set(false) },
                     )
                 }
             }

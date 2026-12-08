@@ -600,106 +600,38 @@ class ScoreboardScreen(
 
         var showQuickLogStrip by remember { mutableStateOf(false) }
 
-        var wheelModeActive by remember { mutableStateOf(false) }
-        var wheelDialPlayerId by remember { mutableStateOf<Int?>(null) }
-        var wheelIndex by remember { mutableIntStateOf(0) }
+        val wheelModeActive by WheelModeSession.active.collectAsState()
+        var wheelFocusedIdx by remember { mutableIntStateOf(0) }
+        val safeFocusedIdx = if (state.players.isEmpty()) 0 else wheelFocusedIdx.coerceIn(0, state.players.lastIndex)
+        val wheelFocusedPlayer = state.players.getOrNull(safeFocusedIdx)
 
-        LaunchedEffect(wheelModeActive) {
-            wheelBridge.captureTurns = wheelModeActive
-        }
-
-        val wheelItems = remember(state.players, latestRoll, state.isTableView) {
-            buildList {
-                state.players.forEach { p ->
-                    val deltaHint = p.lastDelta?.let { d -> if (d > 0) "Last +$d" else "Last $d" } ?: "Tap to dial score"
-                    add(WheelDialItem("p_${p.id}", p.name, deltaHint, "${p.score}"))
-                }
-                add(
-                    WheelDialItem(
-                        "roll",
-                        "Roll Dice",
-                        latestRoll?.let { "Last roll: ${it.total}" } ?: "Roll virtual dice",
-                        latestRoll?.let { "${it.total}" } ?: "🎲",
-                    ),
-                )
-                add(
-                    WheelDialItem(
-                        "view",
-                        if (state.isTableView) "Switch to List View" else "Switch to Tabletop View",
-                        "Change scoreboard layout",
-                    ),
-                )
-                add(WheelDialItem("add_player", "+ Add Player", "Add another seat"))
-                add(WheelDialItem("reset", "Reset All Scores", "Set everyone back to 0"))
-                add(WheelDialItem("back", "Back to Games", "Leave scoreboard"))
-            }
-        }
-
-        fun activateWheelItem(item: WheelDialItem) {
-            runCatching { sealedActivity.vibrator.click() }
-            when {
-                item.id.startsWith("p_") -> {
-                    wheelDialPlayerId = item.id.removePrefix("p_").toIntOrNull()
-                }
-                item.id == "roll" -> viewModel.rollVirtualDice()
-                item.id == "view" -> viewModel.toggleViewMode()
-                item.id == "add_player" -> viewModel.addPlayer()
-                item.id == "reset" -> viewModel.resetScores()
-                item.id == "back" -> {
-                    wheelModeActive = false
-                    goBack()
-                }
-            }
+        LaunchedEffect(wheelModeActive, overlay, nertzPlayerId) {
+            wheelBridge.captureTurns = wheelModeActive && overlay == ScoreboardOverlay.NONE && nertzPlayerId == null
         }
 
         WheelGestureEffect(
             bridge = wheelBridge,
             onTurnUp = {
-                if (!wheelModeActive) return@WheelGestureEffect
-                val pid = wheelDialPlayerId
-                if (pid != null) {
-                    runCatching { sealedActivity.vibrator.click() }
-                    viewModel.adjustScore(pid, +1)
-                } else if (wheelItems.isNotEmpty()) {
-                    wheelIndex = (wheelIndex - 1).coerceAtLeast(0)
-                }
+                if (!wheelModeActive || overlay != ScoreboardOverlay.NONE || nertzPlayerId != null) return@WheelGestureEffect
+                val target = wheelFocusedPlayer ?: return@WheelGestureEffect
+                runCatching { sealedActivity.vibrator.click() }
+                viewModel.adjustScore(target.id, +1)
             },
             onTurnDown = {
-                if (!wheelModeActive) return@WheelGestureEffect
-                val pid = wheelDialPlayerId
-                if (pid != null) {
-                    runCatching { sealedActivity.vibrator.click() }
-                    viewModel.adjustScore(pid, -1)
-                } else if (wheelItems.isNotEmpty()) {
-                    wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex)
-                }
+                if (!wheelModeActive || overlay != ScoreboardOverlay.NONE || nertzPlayerId != null) return@WheelGestureEffect
+                val target = wheelFocusedPlayer ?: return@WheelGestureEffect
+                runCatching { sealedActivity.vibrator.click() }
+                viewModel.adjustScore(target.id, -1)
             },
             onSingleClick = {
-                if (!wheelModeActive) return@WheelGestureEffect
-                if (wheelDialPlayerId != null) {
-                    wheelDialPlayerId = null
-                } else if (wheelItems.isNotEmpty()) {
-                    activateWheelItem(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)])
+                if (!wheelModeActive || overlay != ScoreboardOverlay.NONE || nertzPlayerId != null) return@WheelGestureEffect
+                if (state.players.isNotEmpty()) {
+                    runCatching { sealedActivity.vibrator.click() }
+                    wheelFocusedIdx = (safeFocusedIdx + 1) % state.players.size
                 }
             },
             onDoubleClick = {
-                if (wheelModeActive) {
-                    if (wheelDialPlayerId != null) {
-                        wheelDialPlayerId = null
-                    } else {
-                        wheelModeActive = false
-                    }
-                }
-            },
-            onTripleClick = {
-                if (wheelModeActive) {
-                    wheelModeActive = false
-                    wheelDialPlayerId = null
-                } else {
-                    wheelDialPlayerId = null
-                    wheelIndex = 0
-                    wheelModeActive = true
-                }
+                WheelModeSession.toggle()
             },
         )
 
@@ -831,14 +763,44 @@ class ScoreboardScreen(
                                     },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxHeight(),
+                                        .fillMaxHeight()
+                                        .then(
+                                            if (wheelModeActive && wheelFocusedPlayer?.id == player.id) {
+                                                Modifier.border(3.dp, content)
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
                                 )
                             }
                         }
 
-                        // Slim Center Strip: Back | Direct 1-Tap Roll + Readout | Menu | List
+                        // Slim Center Strip: Wheel Banner OR Back | Roll | Menu | List
                         Column(modifier = Modifier.fillMaxWidth()) {
                             HorizontalDivider(thickness = 1.dp, color = dividerColor)
+                            if (wheelModeActive && wheelFocusedPlayer != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(40.dp)
+                                        .background(content)
+                                        .lightClickable {
+                                            if (state.players.isNotEmpty()) {
+                                                wheelFocusedIdx = (safeFocusedIdx + 1) % state.players.size
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "WHEEL: ${wheelFocusedPlayer.name} · TURN ±1 · CLICK NEXT · 2× EXIT",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = bg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -920,6 +882,7 @@ class ScoreboardScreen(
                                     LightText(text = "List", variant = LightTextVariant.Detail)
                                 }
                             }
+                            }
                             HorizontalDivider(thickness = 1.dp, color = dividerColor)
                         }
 
@@ -979,7 +942,14 @@ class ScoreboardScreen(
                                     },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxHeight(),
+                                        .fillMaxHeight()
+                                        .then(
+                                            if (wheelModeActive && wheelFocusedPlayer?.id == player.id) {
+                                                Modifier.border(3.dp, content)
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
                                 )
                             }
                         }
@@ -1071,6 +1041,31 @@ class ScoreboardScreen(
                             }
                         }
 
+                        if (wheelModeActive && wheelFocusedPlayer != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = sidePad, vertical = 4.dp)
+                                    .background(content, RoundedCornerShape(5.dp))
+                                    .lightClickable {
+                                        if (state.players.isNotEmpty()) {
+                                            wheelFocusedIdx = (safeFocusedIdx + 1) % state.players.size
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "WHEEL: ${wheelFocusedPlayer.name} · TURN ±1 · CLICK NEXT · 2× EXIT",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
                         LightScrollView(
                             modifier = Modifier
                                 .weight(1f)
@@ -1081,7 +1076,9 @@ class ScoreboardScreen(
 
                             state.players.forEach { player ->
                                 val isLead = leaderScore != null && player.score == leaderScore
+                                val isWheelFocused = wheelModeActive && wheelFocusedPlayer?.id == player.id
                                 val statusBadge = when {
+                                    isWheelFocused -> "WHEEL"
                                     isLead && targetReached -> "WINNER"
                                     isLead -> "LEAD"
                                     else -> null
@@ -1090,7 +1087,16 @@ class ScoreboardScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(end = sidePad, top = 7.dp, bottom = 7.dp),
+                                        .padding(end = sidePad, top = 7.dp, bottom = 7.dp)
+                                        .then(
+                                            if (isWheelFocused) {
+                                                Modifier
+                                                    .border(2.dp, content, RoundedCornerShape(8.dp))
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1552,34 +1558,6 @@ class ScoreboardScreen(
                                 viewModel.applyNertzRound(pid, played, left)
                             },
                             onDismiss = { viewModel.openNertzCalc(null) },
-                        )
-                    }
-                }
-
-                if (wheelModeActive) {
-                    val dialPlayer = wheelDialPlayerId?.let { pid -> state.players.find { it.id == pid } }
-                    if (dialPlayer != null) {
-                        WheelValueDial(
-                            title = dialPlayer.name,
-                            stepHint = "${state.gameName.uppercase()} · SCORE DIAL",
-                            valueText = "${dialPlayer.score}",
-                            subtitle = state.targetScore?.let { "Target: $it" } ?: "Turn Up +1 · Turn Down −1",
-                            prevLabel = "${dialPlayer.score + 1}",
-                            nextLabel = "${dialPlayer.score - 1}",
-                            onConfirm = { wheelDialPlayerId = null },
-                            onBack = { wheelDialPlayerId = null },
-                            onExit = { wheelModeActive = false; wheelDialPlayerId = null },
-                        )
-                    } else {
-                        WheelModeScaffold(
-                            title = state.gameName,
-                            stepHint = "WHEEL MODE · PICK PLAYER",
-                            items = wheelItems,
-                            selectedIndex = wheelIndex,
-                            onSelectIndex = { wheelIndex = it },
-                            onActivate = { activateWheelItem(it) },
-                            onBack = { wheelModeActive = false },
-                            onExit = { wheelModeActive = false },
                         )
                     }
                 }

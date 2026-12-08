@@ -356,10 +356,12 @@ class GameTrackerTest {
     }
 
     @Test
-    fun wheelMultiClickClassifierDetectsTripleClickImmediately() {
+    fun wheelMultiClickClassifierDetectsDoubleClickImmediatelyAndSessionPersists() {
         val classifier = com.setholson.gametracker.ui.WheelMultiClickClassifier()
         assertTrue(classifier.onPress(1000L) is com.setholson.gametracker.ui.WheelPressDecision.ScheduleSingle)
-        assertTrue(classifier.onPress(1140L) is com.setholson.gametracker.ui.WheelPressDecision.ScheduleDouble)
-        assertTrue(classifier.onPress(1250L) is com.setholson.gametracker.ui.WheelPressDecision.TriggerTripleNow)
+        assertTrue(classifier.onPress(1180L) is com.setholson.gametracker.ui.WheelPressDecision.TriggerDoubleNow)
+        com.setholson.gametracker.ui.WheelModeSession.set(true)
+        assertTrue(com.setholson.gametracker.ui.WheelModeSession.isActive)
+        com.setholson.gametracker.ui.WheelModeSession.set(false)
     }
 }

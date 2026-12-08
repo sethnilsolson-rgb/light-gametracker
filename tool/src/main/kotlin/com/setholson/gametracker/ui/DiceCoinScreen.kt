@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -14,8 +15,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -199,6 +204,22 @@ class DiceCoinScreen(
 ) : LightScreen<Unit, DiceCoinViewModel>(sealedActivity) {
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<DiceCoinViewModel>
         get() = DiceCoinViewModel::class.java
@@ -230,9 +251,53 @@ class DiceCoinScreen(
         val history by viewModel.history.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val haptics = LocalHapticFeedback.current
+        val wheelModeActive by WheelModeSession.active.collectAsState()
 
         val tickHaptic = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
         val landHaptic = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
+
+        val wheelDiceOptions = remember {
+            listOf("Coin", "D4", "D6", "2D6", "D8", "D10", "D12", "D20", "D100")
+        }
+        var wheelDieIdx by remember { mutableIntStateOf(7) } // Default D20
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (wheelModeActive) {
+                    tickHaptic()
+                    wheelDieIdx = (wheelDieIdx - 1 + wheelDiceOptions.size) % wheelDiceOptions.size
+                }
+            },
+            onTurnDown = {
+                if (wheelModeActive) {
+                    tickHaptic()
+                    wheelDieIdx = (wheelDieIdx + 1) % wheelDiceOptions.size
+                }
+            },
+            onSingleClick = {
+                if (wheelModeActive) {
+                    when (wheelDiceOptions[wheelDieIdx]) {
+                        "Coin" -> viewModel.flipCoin(tickHaptic, landHaptic)
+                        "D4" -> viewModel.rollDie(4, tickHaptic, landHaptic)
+                        "D6" -> viewModel.rollDie(6, tickHaptic, landHaptic)
+                        "2D6" -> viewModel.roll2D6(tickHaptic, landHaptic)
+                        "D8" -> viewModel.rollDie(8, tickHaptic, landHaptic)
+                        "D10" -> viewModel.rollDie(10, tickHaptic, landHaptic)
+                        "D12" -> viewModel.rollDie(12, tickHaptic, landHaptic)
+                        "D20" -> viewModel.rollDie(20, tickHaptic, landHaptic)
+                        "D100" -> viewModel.rollDie(100, tickHaptic, landHaptic)
+                    }
+                }
+            },
+            onDoubleClick = {
+                WheelModeSession.toggle()
+            },
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -254,6 +319,24 @@ class DiceCoinScreen(
                         center = LightTopBarCenter.Text("Dice & Coin"),
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
+
+                    if (wheelModeActive) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 1.5f.gridUnitsAsDp(), vertical = 2.dp)
+                                .background(content, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "WHEEL: ${wheelDiceOptions[wheelDieIdx]} · TURN DIE · CLICK ROLL · 2× EXIT",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = bg,
+                            )
+                        }
+                    }
 
                     // High-contrast interactive Result Card (flashes inverted on land; tap to re-roll!)
                     val boxBg = if (justLanded) content else bg

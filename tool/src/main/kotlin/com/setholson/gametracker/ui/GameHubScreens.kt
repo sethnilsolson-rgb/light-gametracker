@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -15,8 +16,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -95,6 +100,22 @@ class OtherGamesScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<OtherGamesViewModel>
         get() = OtherGamesViewModel::class.java
@@ -138,6 +159,70 @@ class OtherGamesScreen(
                 if (p !in this && p != ScoreboardPreset.FREE) add(p)
             }
             add(ScoreboardPreset.FREE)
+        }
+
+        val wheelModeActive by WheelModeSession.active.collectAsState()
+        var wheelIndex by remember { mutableIntStateOf(0) }
+        LaunchedEffect(wheelModeActive) { wheelBridge.captureTurns = wheelModeActive }
+
+        val wheelItems = remember(resumableSessions, activeMoodSwings, orderedPresets) {
+            buildList {
+                add(WheelDialItem("back", "‹ Back to Home", "Return to Game Tracker"))
+                resumableSessions.forEach { sess ->
+                    add(WheelDialItem("res_${sess.id}", "Resume: ${sess.gameName}", "${sess.state.players.size}P saved", "Live"))
+                }
+                if (activeMoodSwings != null) {
+                    add(WheelDialItem("ms", "Resume: Mood Swings", "Round ${activeMoodSwings.roundNumber}", "Live"))
+                } else {
+                    add(WheelDialItem("ms", "Mood Swings", "2–4P or 2v2", "→"))
+                }
+                orderedPresets.forEach { p ->
+                    add(WheelDialItem("preset_${p.name}", p.label, p.targetScore?.let { "Goal $it" } ?: "Scoreboard", "→"))
+                }
+            }
+        }
+
+        fun activateOtherWheel(item: WheelDialItem) {
+            when {
+                item.id == "back" -> goBack()
+                item.id.startsWith("res_") -> {
+                    val id = item.id.removePrefix("res_")
+                    navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialSessionId = id) })
+                }
+                item.id == "ms" -> navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+                item.id.startsWith("preset_") -> {
+                    val preset = ScoreboardPreset.entries.firstOrNull { it.name == item.id.removePrefix("preset_") } ?: return
+                    navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = preset) })
+                }
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = { if (wheelModeActive && wheelItems.isNotEmpty()) wheelIndex = (wheelIndex - 1).coerceAtLeast(0) },
+            onTurnDown = { if (wheelModeActive && wheelItems.isNotEmpty()) wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex) },
+            onSingleClick = {
+                if (wheelModeActive && wheelItems.isNotEmpty()) {
+                    activateOtherWheel(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)])
+                }
+            },
+            onDoubleClick = { if (WheelModeSession.toggle()) wheelIndex = 0 },
+        )
+
+        if (wheelModeActive) {
+            LightTheme(colors = themeColors) {
+                WheelModeScaffold(
+                    title = "All Games",
+                    stepHint = "WHEEL MODE · 2× TO EXIT",
+                    items = wheelItems,
+                    selectedIndex = wheelIndex,
+                    onSelectIndex = { wheelIndex = it },
+                    onActivate = ::activateOtherWheel,
+                    onBack = { goBack() },
+                    onExit = { WheelModeSession.set(false) },
+                )
+            }
+            return
         }
 
         LightTheme(colors = themeColors) {
@@ -307,6 +392,22 @@ class StartGameScreen(
 ) : SimpleLightScreen<Unit>(sealedActivity) {
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun willShow() {
         super.willShow()
@@ -327,6 +428,59 @@ class StartGameScreen(
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
+        val wheelModeActive by WheelModeSession.active.collectAsState()
+        var wheelIndex by remember { mutableIntStateOf(0) }
+        LaunchedEffect(wheelModeActive) { wheelBridge.captureTurns = wheelModeActive }
+
+        val wheelItems = remember {
+            listOf(
+                WheelDialItem("mtg", "Magic", "2–6P life counter", "→"),
+                WheelDialItem("ms", "Mood Swings", "2–4P or 2v2", "→"),
+                WheelDialItem("catan", "Catan", "Goal 10 · 2d6", "→"),
+                WheelDialItem("nertz", "Nertz", "Goal 100", "→"),
+                WheelDialItem("ttr", "Ticket to Ride", "Routes", "→"),
+                WheelDialItem("yahtzee", "Yahtzee", "5d6", "→"),
+                WheelDialItem("more", "More Games", "All ${ScoreboardPreset.entries.size} presets", "→"),
+                WheelDialItem("back", "‹ Back to Home", "Return to Game Tracker"),
+            )
+        }
+
+        fun activateStartWheel(item: WheelDialItem) {
+            when (item.id) {
+                "mtg" -> navigateTo(screenFactory = { act -> MtgTrackerScreen(act, null, null) })
+                "ms" -> navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+                "catan" -> navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = ScoreboardPreset.CATAN) })
+                "nertz" -> navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = ScoreboardPreset.NERTZ) })
+                "ttr" -> navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = ScoreboardPreset.TICKET_TO_RIDE) })
+                "yahtzee" -> navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialPreset = ScoreboardPreset.YAHTZEE) })
+                "more" -> navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
+                "back" -> goBack()
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = { if (wheelModeActive) wheelIndex = (wheelIndex - 1).coerceAtLeast(0) },
+            onTurnDown = { if (wheelModeActive) wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex) },
+            onSingleClick = { if (wheelModeActive) activateStartWheel(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)]) },
+            onDoubleClick = { if (WheelModeSession.toggle()) wheelIndex = 0 },
+        )
+
+        if (wheelModeActive) {
+            LightTheme(colors = themeColors) {
+                WheelModeScaffold(
+                    title = "Start Game",
+                    stepHint = "WHEEL MODE · 2× TO EXIT",
+                    items = wheelItems,
+                    selectedIndex = wheelIndex,
+                    onSelectIndex = { wheelIndex = it },
+                    onActivate = ::activateStartWheel,
+                    onBack = { goBack() },
+                    onExit = { WheelModeSession.set(false) },
+                )
+            }
+            return
+        }
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -466,6 +620,21 @@ class QuickRowPickerScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<QuickRowPickerViewModel>
         get() = QuickRowPickerViewModel::class.java
@@ -607,6 +776,21 @@ class MoreToolsScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (isWheelButtonKey(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<MoreToolsViewModel>
         get() = MoreToolsViewModel::class.java

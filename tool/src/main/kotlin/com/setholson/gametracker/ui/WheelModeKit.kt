@@ -38,24 +38,49 @@ import com.thelightphone.sdk.ui.lightClickable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 internal const val LIGHT_KEYCODE_ROTARY_TURN_UP = 317
 internal const val LIGHT_KEYCODE_ROTARY_TURN_DOWN = 318
 internal const val LIGHT_KEYCODE_ROTARY_BUTTON_PRESS = 319
-internal const val WHEEL_CLICK_WINDOW_MS = 300L
+internal const val WHEEL_CLICK_WINDOW_MS = 360L
 internal const val WHEEL_TRIPLE_CLICK_WINDOW_MS = 280L
+
+/**
+ * Process-wide Wheel Mode session so navigating between screens inside the tool
+ * keeps Wheel Mode active until the user explicitly double-clicks to exit.
+ */
+internal object WheelModeSession {
+    private val _active = MutableStateFlow(false)
+    val active: StateFlow<Boolean> = _active.asStateFlow()
+    val isActive: Boolean get() = _active.value
+
+    fun set(enabled: Boolean) {
+        _active.value = enabled
+    }
+
+    fun toggle(): Boolean {
+        val next = !_active.value
+        _active.value = next
+        return next
+    }
+}
 
 sealed interface WheelPressDecision {
     data class ScheduleSingle(val pressedAtMs: Long) : WheelPressDecision
     data class ScheduleDouble(val pressedAtMs: Long) : WheelPressDecision
+    data object TriggerDoubleNow : WheelPressDecision
     data object TriggerTripleNow : WheelPressDecision
 }
 
 internal class WheelMultiClickClassifier(
     private val clickWindowMs: Long = WHEEL_CLICK_WINDOW_MS,
     private val tripleWindowMs: Long = WHEEL_TRIPLE_CLICK_WINDOW_MS,
+    private val enableTripleClick: Boolean = false,
 ) {
     private var pendingCount: Int = 0
     private var lastPressAtMs: Long = 0L
@@ -64,11 +89,17 @@ internal class WheelMultiClickClassifier(
         val elapsed = nowMs - lastPressAtMs
         return when {
             pendingCount == 1 && elapsed in 0L..clickWindowMs -> {
-                pendingCount = 2
-                lastPressAtMs = nowMs
-                WheelPressDecision.ScheduleDouble(nowMs)
+                if (enableTripleClick) {
+                    pendingCount = 2
+                    lastPressAtMs = nowMs
+                    WheelPressDecision.ScheduleDouble(nowMs)
+                } else {
+                    pendingCount = 0
+                    lastPressAtMs = 0L
+                    WheelPressDecision.TriggerDoubleNow
+                }
             }
-            pendingCount == 2 && elapsed in 0L..tripleWindowMs -> {
+            enableTripleClick && pendingCount == 2 && elapsed in 0L..tripleWindowMs -> {
                 pendingCount = 0
                 lastPressAtMs = 0L
                 WheelPressDecision.TriggerTripleNow
@@ -96,6 +127,8 @@ internal class WheelMultiClickClassifier(
     }
 }
 
+internal fun isWheelButtonKey(keyCode: Int): Boolean = keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS
+
 internal class WheelHardwareBridge {
     val keyEvents = MutableSharedFlow<Int>(extraBufferCapacity = 64)
 
@@ -114,8 +147,10 @@ internal class WheelHardwareBridge {
                 true
             }
             LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> {
-                if (!captureClicks) return false
-                if (event.repeatCount == 0) keyEvents.tryEmit(keyCode)
+                // Always consume rotary button presses inside tools so LightOS never toggles the flashlight.
+                if (captureClicks && event.repeatCount == 0) {
+                    keyEvents.tryEmit(keyCode)
+                }
                 true
             }
             else -> false
@@ -130,7 +165,7 @@ internal class WheelHardwareBridge {
                 repeat(repeatCount.coerceIn(1, 4)) { keyEvents.tryEmit(keyCode) }
                 true
             }
-            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> captureClicks
+            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> true
             else -> false
         }
     }
@@ -139,7 +174,7 @@ internal class WheelHardwareBridge {
         return when (keyCode) {
             LIGHT_KEYCODE_ROTARY_TURN_UP,
             LIGHT_KEYCODE_ROTARY_TURN_DOWN -> captureTurns
-            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> captureClicks
+            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> true
             else -> false
         }
     }
@@ -152,16 +187,19 @@ internal fun WheelGestureEffect(
     onTurnDown: () -> Unit,
     onSingleClick: () -> Unit,
     onDoubleClick: () -> Unit,
-    onTripleClick: () -> Unit,
+    onTripleClick: () -> Unit = {},
+    enableTripleClick: Boolean = false,
 ) {
     val latestUp by rememberUpdatedState(onTurnUp)
     val latestDown by rememberUpdatedState(onTurnDown)
     val latestSingle by rememberUpdatedState(onSingleClick)
     val latestDouble by rememberUpdatedState(onDoubleClick)
     val latestTriple by rememberUpdatedState(onTripleClick)
-    val classifier = remember { WheelMultiClickClassifier() }
+    val classifier = remember(enableTripleClick) {
+        WheelMultiClickClassifier(enableTripleClick = enableTripleClick)
+    }
 
-    LaunchedEffect(bridge) {
+    LaunchedEffect(bridge, classifier) {
         var pendingJob: Job? = null
         bridge.keyEvents.collect { code ->
             when (code) {
@@ -187,6 +225,11 @@ internal fun WheelGestureEffect(
                                     latestDouble()
                                 }
                             }
+                        }
+                        WheelPressDecision.TriggerDoubleNow -> {
+                            pendingJob?.cancel()
+                            pendingJob = null
+                            latestDouble()
                         }
                         WheelPressDecision.TriggerTripleNow -> {
                             pendingJob?.cancel()
@@ -218,7 +261,7 @@ internal fun WheelModeScaffold(
     onBack: () -> Unit,
     onExit: () -> Unit,
     emptyText: String = "No items available.",
-    footerHint: String = "Turn: Move · Click: Select · 2×: Back · 3×: Exit",
+    footerHint: String = "Turn: Move · Click: Select · 2×: Exit Wheel",
 ) {
     val colors = LightThemeTokens.colors
     val typography = LightThemeTokens.typography
@@ -433,7 +476,7 @@ internal fun WheelValueDial(
     onConfirm: () -> Unit,
     onBack: () -> Unit,
     onExit: () -> Unit,
-    footerHint: String = "Turn: +1 / -1 · Click: Done · 2×: Back",
+    footerHint: String = "Turn: Adjust · Click: Confirm · 2×: Exit Wheel",
 ) {
     val colors = LightThemeTokens.colors
     val typography = LightThemeTokens.typography
@@ -458,12 +501,15 @@ internal fun WheelValueDial(
                         fontSize = 14.5f.designVerticalPxToSp(),
                         color = colors.content.copy(alpha = 0.60f),
                     ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = title,
                     style = typography.heading.copy(
                         fontSize = 26f.designVerticalPxToSp(),
+                        lineHeight = 31f.designVerticalPxToSp(),
                         fontWeight = FontWeight.Medium,
                         color = colors.content,
                     ),
@@ -497,57 +543,69 @@ internal fun WheelValueDial(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = prevLabel.orEmpty(),
-                style = typography.detail.copy(
-                    fontSize = 22f.designVerticalPxToSp(),
-                    color = colors.content.copy(alpha = 0.36f),
-                ),
-                modifier = Modifier.padding(bottom = 18.dp),
-            )
+            if (!prevLabel.isNullOrBlank()) {
+                Text(
+                    text = prevLabel,
+                    style = typography.detail.copy(
+                        fontSize = 20f.designVerticalPxToSp(),
+                        color = colors.content.copy(alpha = 0.38f),
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+            }
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.content, RoundedCornerShape(14.dp))
                     .lightClickable(onClick = onConfirm)
-                    .padding(horizontal = 20.dp, vertical = 22.dp),
+                    .padding(horizontal = 20.dp, vertical = 26.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = valueText,
                         style = typography.heading.copy(
-                            fontSize = 44f.designVerticalPxToSp(),
-                            lineHeight = 50f.designVerticalPxToSp(),
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 40f.designVerticalPxToSp(),
+                            lineHeight = 46f.designVerticalPxToSp(),
+                            fontWeight = FontWeight.Bold,
                             color = colors.background,
                         ),
                         textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     if (!subtitle.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = subtitle,
                             style = typography.detail.copy(
-                                fontSize = 17.5f.designVerticalPxToSp(),
-                                lineHeight = 23f.designVerticalPxToSp(),
-                                color = colors.background.copy(alpha = 0.80f),
+                                fontSize = 17f.designVerticalPxToSp(),
+                                lineHeight = 22f.designVerticalPxToSp(),
+                                color = colors.background.copy(alpha = 0.78f),
                             ),
                             textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
             }
 
-            Text(
-                text = nextLabel.orEmpty(),
-                style = typography.detail.copy(
-                    fontSize = 22f.designVerticalPxToSp(),
-                    color = colors.content.copy(alpha = 0.36f),
-                ),
-                modifier = Modifier.padding(top = 18.dp),
-            )
+            if (!nextLabel.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = nextLabel,
+                    style = typography.detail.copy(
+                        fontSize = 20f.designVerticalPxToSp(),
+                        color = colors.content.copy(alpha = 0.38f),
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         HorizontalDivider(color = colors.content.copy(alpha = 0.16f), thickness = 1.dp)
@@ -564,6 +622,8 @@ internal fun WheelValueDial(
                     fontSize = 14.5f.designVerticalPxToSp(),
                     color = colors.content.copy(alpha = 0.60f),
                 ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             Text(

@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -211,6 +213,22 @@ class ChessClockScreen(
 ) : LightScreen<Unit, ChessClockViewModel>(sealedActivity) {
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<ChessClockViewModel>
         get() = ChessClockViewModel::class.java
@@ -239,6 +257,43 @@ class ChessClockScreen(
         val isForeground by isForegroundFlow.collectAsState()
         val haptics = LocalHapticFeedback.current
         val lineColor = LightThemeTokens.colors.content.copy(alpha = 0.28f)
+        val wheelModeActive by WheelModeSession.active.collectAsState()
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (wheelModeActive && !ui.isRunning) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.cyclePreset()
+                }
+            },
+            onTurnDown = {
+                if (wheelModeActive && !ui.isRunning) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.cyclePreset()
+                }
+            },
+            onSingleClick = {
+                if (wheelModeActive) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val active = ui.activePlayer
+                    if (active == null) {
+                        viewModel.tapPlayerZone(1)
+                    } else if (ui.isRunning) {
+                        viewModel.tapPlayerZone(active)
+                    } else {
+                        viewModel.togglePause()
+                    }
+                }
+            },
+            onDoubleClick = {
+                WheelModeSession.toggle()
+            },
+        )
 
         LightTheme(colors = themeColors) {
             Box(
