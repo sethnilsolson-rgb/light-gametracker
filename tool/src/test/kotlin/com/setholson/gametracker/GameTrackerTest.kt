@@ -354,4 +354,12 @@ class GameTrackerTest {
         assertEquals(2, lukeOnly.manualRolls)
         assertEquals(7.0, lukeOnly.average, 1e-9)
     }
+
+    @Test
+    fun wheelMultiClickClassifierDetectsTripleClickImmediately() {
+        val classifier = com.setholson.gametracker.ui.WheelMultiClickClassifier()
+        assertTrue(classifier.onPress(1000L) is com.setholson.gametracker.ui.WheelPressDecision.ScheduleSingle)
+        assertTrue(classifier.onPress(1140L) is com.setholson.gametracker.ui.WheelPressDecision.ScheduleDouble)
+        assertTrue(classifier.onPress(1250L) is com.setholson.gametracker.ui.WheelPressDecision.TriggerTripleNow)
+    }
 }

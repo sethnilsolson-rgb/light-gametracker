@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,9 +21,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -386,6 +391,22 @@ class MtgTrackerScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<MtgTrackerViewModel>
         get() = MtgTrackerViewModel::class.java
@@ -433,6 +454,108 @@ class MtgTrackerScreen(
         val canUndo by viewModel.canUndo.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val haptics = LocalHapticFeedback.current
+
+        var wheelModeActive by remember { mutableStateOf(false) }
+        var wheelDialPlayerId by remember { mutableStateOf<Int?>(null) }
+        var wheelIndex by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        val wheelItems = remember(state.players, canUndo) {
+            buildList {
+                state.players.forEach { p ->
+                    add(
+                        WheelDialItem(
+                            "p_${p.id}",
+                            p.name,
+                            if (p.poison > 0) "Poison ${p.poison} · Tap to dial life" else "Tap to dial life",
+                            "${p.life} ♥",
+                        ),
+                    )
+                }
+                if (canUndo) {
+                    add(WheelDialItem("undo", "Undo Last Change", "Revert previous life step"))
+                }
+                add(WheelDialItem("dice", "Dice & Coin", "Roll dice or flip coin"))
+                add(WheelDialItem("rules", "MTG Rulings", "Look up card rules"))
+                add(WheelDialItem("reset", "Reset Table", "Restore starting life (${state.startingLife})"))
+                add(WheelDialItem("back", "Back to Games", "Leave Magic table"))
+            }
+        }
+
+        fun activateWheelItem(item: WheelDialItem) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            when {
+                item.id.startsWith("p_") -> wheelDialPlayerId = item.id.removePrefix("p_").toIntOrNull()
+                item.id == "undo" -> viewModel.undo()
+                item.id == "dice" -> {
+                    wheelModeActive = false
+                    navigateTo(screenFactory = { act -> DiceCoinScreen(act) })
+                }
+                item.id == "rules" -> {
+                    wheelModeActive = false
+                    navigateTo(screenFactory = { act -> MtgRulingsScreen(act) })
+                }
+                item.id == "reset" -> viewModel.resetGame()
+                item.id == "back" -> {
+                    wheelModeActive = false
+                    goBack()
+                }
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                val pid = wheelDialPlayerId
+                if (pid != null) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.adjustLife(pid, +1)
+                } else if (wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex - 1).coerceAtLeast(0)
+                }
+            },
+            onTurnDown = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                val pid = wheelDialPlayerId
+                if (pid != null) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.adjustLife(pid, -1)
+                } else if (wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex)
+                }
+            },
+            onSingleClick = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                if (wheelDialPlayerId != null) {
+                    wheelDialPlayerId = null
+                } else if (wheelItems.isNotEmpty()) {
+                    activateWheelItem(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)])
+                }
+            },
+            onDoubleClick = {
+                if (wheelModeActive) {
+                    if (wheelDialPlayerId != null) {
+                        wheelDialPlayerId = null
+                    } else {
+                        wheelModeActive = false
+                    }
+                }
+            },
+            onTripleClick = {
+                if (wheelModeActive) {
+                    wheelModeActive = false
+                    wheelDialPlayerId = null
+                } else {
+                    wheelDialPlayerId = null
+                    wheelIndex = 0
+                    wheelModeActive = true
+                }
+            },
+        )
 
         LightTheme(colors = themeColors) {
             Box(
@@ -661,6 +784,34 @@ class MtgTrackerScreen(
                                     viewModel.adjustCommanderDamage(victimId, attackerId, delta)
                                 },
                                 onDismiss = { viewModel.openCommanderModal(null) },
+                            )
+                        }
+                    }
+
+                    if (wheelModeActive) {
+                        val dialPlayer = wheelDialPlayerId?.let { pid -> state.players.find { it.id == pid } }
+                        if (dialPlayer != null) {
+                            WheelValueDial(
+                                title = dialPlayer.name,
+                                stepHint = "MAGIC · LIFE DIAL",
+                                valueText = "${dialPlayer.life}",
+                                subtitle = "Turn Up +1 · Turn Down −1 · Starting ${state.startingLife}",
+                                prevLabel = "${dialPlayer.life + 1}",
+                                nextLabel = "${dialPlayer.life - 1}",
+                                onConfirm = { wheelDialPlayerId = null },
+                                onBack = { wheelDialPlayerId = null },
+                                onExit = { wheelModeActive = false; wheelDialPlayerId = null },
+                            )
+                        } else {
+                            WheelModeScaffold(
+                                title = "Magic (${state.playerCount}P)",
+                                stepHint = "WHEEL MODE · PICK PLAYER",
+                                items = wheelItems,
+                                selectedIndex = wheelIndex,
+                                onSelectIndex = { wheelIndex = it },
+                                onActivate = { activateWheelItem(it) },
+                                onBack = { wheelModeActive = false },
+                                onExit = { wheelModeActive = false },
                             )
                         }
                     }

@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -536,6 +538,22 @@ class ScoreboardScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override val viewModelClass: Class<ScoreboardViewModel>
         get() = ScoreboardViewModel::class.java
@@ -581,6 +599,109 @@ class ScoreboardScreen(
         val availableBonuses = activePreset.bonuses
 
         var showQuickLogStrip by remember { mutableStateOf(false) }
+
+        var wheelModeActive by remember { mutableStateOf(false) }
+        var wheelDialPlayerId by remember { mutableStateOf<Int?>(null) }
+        var wheelIndex by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        val wheelItems = remember(state.players, latestRoll, state.isTableView) {
+            buildList {
+                state.players.forEach { p ->
+                    val deltaHint = p.lastDelta?.let { d -> if (d > 0) "Last +$d" else "Last $d" } ?: "Tap to dial score"
+                    add(WheelDialItem("p_${p.id}", p.name, deltaHint, "${p.score}"))
+                }
+                add(
+                    WheelDialItem(
+                        "roll",
+                        "Roll Dice",
+                        latestRoll?.let { "Last roll: ${it.total}" } ?: "Roll virtual dice",
+                        latestRoll?.let { "${it.total}" } ?: "🎲",
+                    ),
+                )
+                add(
+                    WheelDialItem(
+                        "view",
+                        if (state.isTableView) "Switch to List View" else "Switch to Tabletop View",
+                        "Change scoreboard layout",
+                    ),
+                )
+                add(WheelDialItem("add_player", "+ Add Player", "Add another seat"))
+                add(WheelDialItem("reset", "Reset All Scores", "Set everyone back to 0"))
+                add(WheelDialItem("back", "Back to Games", "Leave scoreboard"))
+            }
+        }
+
+        fun activateWheelItem(item: WheelDialItem) {
+            runCatching { sealedActivity.vibrator.click() }
+            when {
+                item.id.startsWith("p_") -> {
+                    wheelDialPlayerId = item.id.removePrefix("p_").toIntOrNull()
+                }
+                item.id == "roll" -> viewModel.rollVirtualDice()
+                item.id == "view" -> viewModel.toggleViewMode()
+                item.id == "add_player" -> viewModel.addPlayer()
+                item.id == "reset" -> viewModel.resetScores()
+                item.id == "back" -> {
+                    wheelModeActive = false
+                    goBack()
+                }
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                val pid = wheelDialPlayerId
+                if (pid != null) {
+                    runCatching { sealedActivity.vibrator.click() }
+                    viewModel.adjustScore(pid, +1)
+                } else if (wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex - 1).coerceAtLeast(0)
+                }
+            },
+            onTurnDown = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                val pid = wheelDialPlayerId
+                if (pid != null) {
+                    runCatching { sealedActivity.vibrator.click() }
+                    viewModel.adjustScore(pid, -1)
+                } else if (wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex)
+                }
+            },
+            onSingleClick = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                if (wheelDialPlayerId != null) {
+                    wheelDialPlayerId = null
+                } else if (wheelItems.isNotEmpty()) {
+                    activateWheelItem(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)])
+                }
+            },
+            onDoubleClick = {
+                if (wheelModeActive) {
+                    if (wheelDialPlayerId != null) {
+                        wheelDialPlayerId = null
+                    } else {
+                        wheelModeActive = false
+                    }
+                }
+            },
+            onTripleClick = {
+                if (wheelModeActive) {
+                    wheelModeActive = false
+                    wheelDialPlayerId = null
+                } else {
+                    wheelDialPlayerId = null
+                    wheelIndex = 0
+                    wheelModeActive = true
+                }
+            },
+        )
 
         val isNertzMode = state.gameName.contains("Nertz", ignoreCase = true)
 
@@ -1431,6 +1552,34 @@ class ScoreboardScreen(
                                 viewModel.applyNertzRound(pid, played, left)
                             },
                             onDismiss = { viewModel.openNertzCalc(null) },
+                        )
+                    }
+                }
+
+                if (wheelModeActive) {
+                    val dialPlayer = wheelDialPlayerId?.let { pid -> state.players.find { it.id == pid } }
+                    if (dialPlayer != null) {
+                        WheelValueDial(
+                            title = dialPlayer.name,
+                            stepHint = "${state.gameName.uppercase()} · SCORE DIAL",
+                            valueText = "${dialPlayer.score}",
+                            subtitle = state.targetScore?.let { "Target: $it" } ?: "Turn Up +1 · Turn Down −1",
+                            prevLabel = "${dialPlayer.score + 1}",
+                            nextLabel = "${dialPlayer.score - 1}",
+                            onConfirm = { wheelDialPlayerId = null },
+                            onBack = { wheelDialPlayerId = null },
+                            onExit = { wheelModeActive = false; wheelDialPlayerId = null },
+                        )
+                    } else {
+                        WheelModeScaffold(
+                            title = state.gameName,
+                            stepHint = "WHEEL MODE · PICK PLAYER",
+                            items = wheelItems,
+                            selectedIndex = wheelIndex,
+                            onSelectIndex = { wheelIndex = it },
+                            onActivate = { activateWheelItem(it) },
+                            onBack = { wheelModeActive = false },
+                            onExit = { wheelModeActive = false },
                         )
                     }
                 }

@@ -1,5 +1,6 @@
 package com.setholson.gametracker.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -15,8 +16,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -112,6 +118,22 @@ class HomeScreen(
         get() = HomeViewModel::class.java
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun createViewModel() = HomeViewModel(repository)
 
@@ -165,6 +187,85 @@ class HomeScreen(
         val activeMoodSwings = savedMoodSwings?.takeIf { ms ->
             ms.winnerId == null && (ms.roundNumber > 1 || ms.players.any { it.currentRoundScore > 0 })
         }
+
+        var wheelModeActive by remember { mutableStateOf(false) }
+        var wheelIndex by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        val wheelItems = remember(latestScoreboard, activeMoodSwings, activeMtg, quickRow1, quickRow2) {
+            buildList {
+                when {
+                    latestScoreboard != null -> add(
+                        WheelDialItem("resume_sb", "Resume: ${latestScoreboard!!.gameName}", "Return to active scoreboard", "Live"),
+                    )
+                    activeMoodSwings != null -> add(
+                        WheelDialItem("resume_ms", "Resume: Mood Swings", "Round ${activeMoodSwings.roundNumber}", "Live"),
+                    )
+                    activeMtg != null -> add(
+                        WheelDialItem("resume_mtg", "Resume: Magic (${activeMtg.playerCount}P)", "Active life table", "Live"),
+                    )
+                }
+                add(WheelDialItem("start", "Start Game", "Pick any board or card game", "→"))
+                add(WheelDialItem("mtg", "Magic", activeMtg?.let { "${it.playerCount}P active" } ?: "2–6P life counter", "→"))
+                add(WheelDialItem("q1", quickRow1.title, "Quick Row #1", "→"))
+                add(WheelDialItem("q2", quickRow2.title, "Quick Row #2", "→"))
+                add(WheelDialItem("more_games", "More Games", "All games & presets", "→"))
+                add(WheelDialItem("clock", "Chess Clock", "2-player game timer", "→"))
+                add(WheelDialItem("dice", "Dice & Coin", "Virtual dice & coin flip", "→"))
+                add(WheelDialItem("rulings", "MTG Rulings", "Search card rules", "→"))
+            }
+        }
+
+        fun activateWheelItem(item: WheelDialItem) {
+            wheelModeActive = false
+            when (item.id) {
+                "resume_sb" -> latestScoreboard?.let { sess ->
+                    navigateTo(screenFactory = { act -> ScoreboardScreen(act, initialSessionId = sess.id) })
+                }
+                "resume_ms" -> navigateTo(screenFactory = { act -> MoodSwingsScreen(act) })
+                "resume_mtg", "mtg" -> navigateTo(screenFactory = { act -> MtgTrackerScreen(act, null, null) })
+                "start" -> navigateTo(screenFactory = { act -> StartGameScreen(act) })
+                "q1" -> openQuickShortcut(quickRow1)
+                "q2" -> openQuickShortcut(quickRow2)
+                "more_games" -> navigateTo(screenFactory = { act -> OtherGamesScreen(act) })
+                "clock" -> navigateTo(screenFactory = { act -> ChessClockScreen(act) })
+                "dice" -> navigateTo(screenFactory = { act -> DiceCoinScreen(act) })
+                "rulings" -> navigateTo(screenFactory = { act -> MtgRulingsScreen(act) })
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (wheelModeActive && wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex - 1).coerceAtLeast(0)
+                }
+            },
+            onTurnDown = {
+                if (wheelModeActive && wheelItems.isNotEmpty()) {
+                    wheelIndex = (wheelIndex + 1).coerceAtMost(wheelItems.lastIndex)
+                }
+            },
+            onSingleClick = {
+                if (wheelModeActive && wheelItems.isNotEmpty()) {
+                    activateWheelItem(wheelItems[wheelIndex.coerceIn(0, wheelItems.lastIndex)])
+                }
+            },
+            onDoubleClick = {
+                if (wheelModeActive) wheelModeActive = false
+            },
+            onTripleClick = {
+                if (wheelModeActive) {
+                    wheelModeActive = false
+                } else {
+                    wheelIndex = 0
+                    wheelModeActive = true
+                }
+            },
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -347,6 +448,19 @@ class HomeScreen(
 
                         Spacer(modifier = Modifier.height(4.dp))
                     }
+                }
+
+                if (wheelModeActive) {
+                    WheelModeScaffold(
+                        title = "Game Tracker",
+                        stepHint = "WHEEL MODE · LAUNCH GAME",
+                        items = wheelItems,
+                        selectedIndex = wheelIndex,
+                        onSelectIndex = { wheelIndex = it },
+                        onActivate = { activateWheelItem(it) },
+                        onBack = { wheelModeActive = false },
+                        onExit = { wheelModeActive = false },
+                    )
                 }
             }
         }
