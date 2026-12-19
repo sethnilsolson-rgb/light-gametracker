@@ -35,7 +35,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.setholson.gametracker.GameTrackerEntryPoint
 import com.setholson.gametracker.data.GameRepository
+import com.setholson.gametracker.data.GameTrackerBackup
+import com.setholson.gametracker.data.GameTrackerBackupMirrorStatus
 import com.setholson.gametracker.db.GameDatabase
 import com.setholson.gametracker.model.MoodSwingsState
 import com.setholson.gametracker.model.MtgTableState
@@ -97,6 +100,15 @@ class HomeViewModel(
     )
     val quickRow2: StateFlow<QuickGameShortcut> = _quickRow2.asStateFlow()
 
+    private val _backupStatus = MutableStateFlow(GameTrackerBackupMirrorStatus())
+    val backupStatus: StateFlow<GameTrackerBackupMirrorStatus> = _backupStatus.asStateFlow()
+
+    private val _syncMessage = MutableStateFlow<String?>(null)
+    val syncMessage: StateFlow<String?> = _syncMessage.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
     private var appliedDefaultOledDark = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -106,20 +118,59 @@ class HomeViewModel(
             LightThemeController.setDarkTheme()
         }
         viewModelScope.launch {
-            _savedMtg.value = repository.loadMtgState()
-            _savedMoodSwings.value = repository.loadMoodSwingsState()
-            val sessions = repository.listScoreboardSessions()
-            val activeSessions = sessions.filter { s ->
-                !s.isFinished && (s.rolls.isNotEmpty() || s.state.players.any { it.score != 0 })
-            }
-            _resumableSessions.value = activeSessions
-            _latestScoreboard.value = activeSessions.firstOrNull()
-            _savedGameCount.value = sessions.size
-            _totalLoggedRolls.value = sessions.sumOf { it.rolls.size }
-            _cachedCardCount.value = repository.getRecentCachedCards().size
-            _quickRow1.value = repository.loadQuickRowShortcut(1)
-            _quickRow2.value = repository.loadQuickRowShortcut(2)
+            refreshLoadedState()
+            syncDashboardBackupInternal(silent = true)
         }
+    }
+
+    fun onDashboardDataUpdated() {
+        viewModelScope.launch {
+            syncDashboardBackupInternal(silent = true)
+        }
+    }
+
+    fun syncDashboardBackup() {
+        if (_isSyncing.value) return
+        viewModelScope.launch {
+            syncDashboardBackupInternal(silent = false)
+        }
+    }
+
+    private suspend fun syncDashboardBackupInternal(silent: Boolean) {
+        _isSyncing.value = true
+        try {
+            val result = GameTrackerBackup.syncWithDashboard(repository)
+            refreshLoadedState()
+            _backupStatus.value = GameTrackerBackup.getMirrorStatus(repository)
+            if (result.hasChanges) {
+                _syncMessage.value = result.summaryText()
+            } else if (!silent) {
+                _syncMessage.value = "Synced to Light Phone Dashboard"
+            }
+        } catch (_: Exception) {
+            if (!silent) {
+                _syncMessage.value = "Dashboard sync failed"
+            }
+        } finally {
+            _isSyncing.value = false
+        }
+    }
+
+    private suspend fun refreshLoadedState() {
+        _savedMtg.value = repository.loadMtgState()
+        _savedMoodSwings.value = repository.loadMoodSwingsState()
+        val sessions = repository.listScoreboardSessions()
+        val activeSessions = sessions.filter { s ->
+            !s.isFinished && (s.rolls.isNotEmpty() || s.state.players.any { it.score != 0 })
+        }
+        _resumableSessions.value = activeSessions
+        _latestScoreboard.value = activeSessions.firstOrNull()
+        _savedGameCount.value = sessions.size
+        _totalLoggedRolls.value = sessions.sumOf { it.rolls.size }
+        _cachedCardCount.value = repository.getAllCachedCardsCountSync()
+        _quickRow1.value = repository.loadQuickRowShortcut(1)
+        _quickRow2.value = repository.loadQuickRowShortcut(2)
+        _backupStatus.value = GameTrackerBackup.getMirrorStatus(repository)
     }
 
     fun toggleTheme() {
@@ -136,14 +187,17 @@ class HomeScreen(
     sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, HomeViewModel>(sealedActivity) {
 
-    private val repository = GameRepository.getInstance {
-        lightContext.buildDatabase(
-            GameDatabase::class.java,
-            GameRepository.DATABASE_NAME,
-        ) {
-            fallbackToDestructiveMigration(true)
-        }
-    }
+    private val repository = GameRepository.getInstance(
+        dbProvider = {
+            lightContext.buildDatabase(
+                GameDatabase::class.java,
+                GameRepository.DATABASE_NAME,
+            ) {
+                fallbackToDestructiveMigration(true)
+            }
+        },
+        filesDir = lightContext.filesDir,
+    )
 
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
@@ -213,9 +267,19 @@ class HomeScreen(
         val savedGameCount by viewModel.savedGameCount.collectAsState()
         val quickRow1 by viewModel.quickRow1.collectAsState()
         val quickRow2 by viewModel.quickRow2.collectAsState()
+        val backupStatus by viewModel.backupStatus.collectAsState()
+        val syncMessage by viewModel.syncMessage.collectAsState()
+        val isSyncing by viewModel.isSyncing.collectAsState()
+        val usbUpdateCount by GameTrackerEntryPoint.usbUpdateCount.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
         val isDark = LightThemeController.isDarkTheme
         val haptic = LocalHapticFeedback.current
+
+        LaunchedEffect(usbUpdateCount) {
+            if (usbUpdateCount > 0L) {
+                viewModel.onDashboardDataUpdated()
+            }
+        }
 
         val activeMtg = savedMtg?.takeIf { m ->
             m.players.any { it.life != m.startingLife }
@@ -680,6 +744,45 @@ class HomeScreen(
                                 badge = if (isDark) "Dark" else "Light",
                                 onClick = { viewModel.toggleTheme() },
                             )
+                            HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                            val syncTimeLabel = remember(backupStatus.lastSyncedEpochMs) {
+                                backupStatus.lastSyncedEpochMs?.let { ts ->
+                                    java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)
+                                        .format(java.util.Date(ts))
+                                }
+                            }
+                            val dashboardSubtitle = when {
+                                isSyncing -> "Syncing games & roll history…"
+                                backupStatus.hasPendingImport -> "Import ready · ${backupStatus.countsSummary()}"
+                                syncTimeLabel != null -> "${backupStatus.countsSummary()} · Synced $syncTimeLabel"
+                                else -> "Auto-synced to LightOS Cloud & Dashboard"
+                            }
+                            HubRow(
+                                title = "Light Phone Dashboard",
+                                subtitle = dashboardSubtitle,
+                                badge = when {
+                                    isSyncing -> "Syncing"
+                                    backupStatus.hasPendingImport -> "Import"
+                                    else -> "Sync"
+                                },
+                                onClick = { viewModel.syncDashboardBackup() },
+                            )
+                            if (!syncMessage.isNullOrBlank()) {
+                                LightText(
+                                    text = syncMessage.orEmpty(),
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                    modifier = Modifier.padding(bottom = 6.dp),
+                                )
+                            } else {
+                                LightText(
+                                    text = "Back up or restore saved games, dice stats & MTG cache via Light Phone Dashboard.",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                    modifier = Modifier.padding(bottom = 6.dp),
+                                )
+                            }
 
                             Spacer(modifier = Modifier.height(20.dp))
                         }

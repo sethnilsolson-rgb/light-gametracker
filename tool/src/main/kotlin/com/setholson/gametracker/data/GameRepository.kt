@@ -10,16 +10,35 @@ import com.setholson.gametracker.model.MtgTableState
 import com.setholson.gametracker.model.QuickGameShortcut
 import com.setholson.gametracker.model.SavedScoreboardSession
 import com.setholson.gametracker.model.ScoreboardState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.Locale
 
 class GameRepository(
     private val database: GameDatabase,
+    @Volatile private var filesDir: File? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun attachFilesDir(dir: File?) {
+        if (dir != null) filesDir = dir
+    }
+
+    fun filesDirOrNull(): File? = filesDir
+
+    fun syncBackupMirrorAsync() {
+        if (filesDir == null) return
+        ioScope.launch {
+            runCatching { GameTrackerBackup.syncSharedBackupMirror(this@GameRepository) }
+        }
+    }
 
     private fun normalizeCardKey(name: String): String =
         name.trim().lowercase(Locale.US).replace(Regex("\\s+"), " ")
@@ -38,6 +57,7 @@ class GameRepository(
             database.gameDao().saveState(
                 SavedGameStateEntity(KEY_MTG_STATE, json.encodeToString(state))
             )
+            syncBackupMirrorAsync()
         }
     }
 
@@ -51,6 +71,7 @@ class GameRepository(
             database.gameDao().saveState(
                 SavedGameStateEntity(KEY_SCOREBOARD_STATE, json.encodeToString(state))
             )
+            syncBackupMirrorAsync()
         }
     }
 
@@ -78,6 +99,7 @@ class GameRepository(
     suspend fun setActiveScoreboardSessionId(sessionId: String) = withContext(Dispatchers.IO) {
         runCatching {
             database.gameDao().saveState(SavedGameStateEntity(KEY_SCOREBOARD_ACTIVE_SESSION_ID, sessionId))
+            syncBackupMirrorAsync()
         }
     }
 
@@ -104,6 +126,7 @@ class GameRepository(
             database.gameDao().saveState(
                 SavedGameStateEntity(KEY_SCOREBOARD_SESSION_INDEX, json.encodeToString(nextIds))
             )
+            syncBackupMirrorAsync()
         }
     }
 
@@ -126,6 +149,7 @@ class GameRepository(
                     SavedGameStateEntity(KEY_SCOREBOARD_ACTIVE_SESSION_ID, nextIds.firstOrNull().orEmpty())
                 )
             }
+            syncBackupMirrorAsync()
         }
     }
 
@@ -141,6 +165,7 @@ class GameRepository(
             database.gameDao().saveState(
                 SavedGameStateEntity(KEY_MOOD_SWINGS_STATE, json.encodeToString(state))
             )
+            syncBackupMirrorAsync()
         }
     }
 
@@ -155,6 +180,7 @@ class GameRepository(
         val key = if (slot == 1) KEY_QUICK_ROW_1 else KEY_QUICK_ROW_2
         runCatching {
             database.gameDao().saveState(SavedGameStateEntity(key, shortcutId))
+            syncBackupMirrorAsync()
         }
     }
 
@@ -196,8 +222,150 @@ class GameRepository(
                     rulingsJson = json.encodeToString(detail.rulings),
                 )
                 database.gameDao().upsertCard(entity)
+                syncBackupMirrorAsync()
             }
             remote
+        }
+
+    // -------------------------------------------------------------------------
+    // Light Phone Dashboard / Cloud Backup Export & Deduplicated Restore
+    // -------------------------------------------------------------------------
+
+    suspend fun getAllCachedCardsCountSync(): Int = withContext(Dispatchers.IO) {
+        runCatching { database.gameDao().getAllCachedCards().size }.getOrDefault(0)
+    }
+
+    suspend fun exportBackupSnapshotSync(): GameTrackerBackupDto = withContext(Dispatchers.IO) {
+        val dao = database.gameDao()
+        val states = dao.getAllStates().map {
+            SavedGameStateBackupDto(
+                stateKey = it.stateKey,
+                payloadJson = it.payloadJson,
+                updatedAt = it.updatedAt,
+            )
+        }
+        val cards = dao.getAllCachedCards().map {
+            CachedMtgCardBackupDto(
+                nameKey = it.nameKey,
+                displayName = it.displayName,
+                manaCost = it.manaCost,
+                typeLine = it.typeLine,
+                oracleText = it.oracleText,
+                powerToughness = it.powerToughness,
+                rulingsJson = it.rulingsJson,
+                cachedAt = it.cachedAt,
+            )
+        }
+        GameTrackerBackupDto(
+            formatVersion = 1,
+            exportedAtEpochMs = System.currentTimeMillis(),
+            savedStates = states,
+            cachedCards = cards,
+        )
+    }
+
+    suspend fun importBackupDto(dto: GameTrackerBackupDto): GameTrackerBackupImportResult =
+        withContext(Dispatchers.IO) {
+            val dao = database.gameDao()
+            val existingStates = dao.getAllStates().associateBy { it.stateKey }.toMutableMap()
+            val existingCards = dao.getAllCachedCards().associateBy { it.nameKey }
+
+            var sessionsRestored = 0
+            var statesRestored = 0
+            var cardsRestored = 0
+
+            for (incoming in dto.savedStates) {
+                if (incoming.stateKey == KEY_SCOREBOARD_SESSION_INDEX) continue
+
+                val local = existingStates[incoming.stateKey]
+                if (incoming.stateKey.startsWith("scoreboard_session_")) {
+                    val incomingSession = runCatching {
+                        json.decodeFromString<SavedScoreboardSession>(incoming.payloadJson)
+                    }.getOrNull() ?: continue
+                    val localSession = local?.let {
+                        runCatching { json.decodeFromString<SavedScoreboardSession>(it.payloadJson) }.getOrNull()
+                    }
+                    val shouldWrite = localSession == null ||
+                        incomingSession.updatedAtMs > localSession.updatedAtMs ||
+                        (incomingSession.updatedAtMs == localSession.updatedAtMs &&
+                            incomingSession.rolls.size > localSession.rolls.size)
+                    if (shouldWrite) {
+                        val entity = SavedGameStateEntity(
+                            stateKey = incoming.stateKey,
+                            payloadJson = incoming.payloadJson,
+                            updatedAt = maxOf(incoming.updatedAt, incomingSession.updatedAtMs),
+                        )
+                        dao.saveState(entity)
+                        existingStates[incoming.stateKey] = entity
+                        sessionsRestored++
+                    }
+                } else {
+                    val shouldWrite = local == null ||
+                        (incoming.updatedAt > local.updatedAt && incoming.payloadJson != local.payloadJson)
+                    if (shouldWrite) {
+                        val entity = SavedGameStateEntity(
+                            stateKey = incoming.stateKey,
+                            payloadJson = incoming.payloadJson,
+                            updatedAt = incoming.updatedAt,
+                        )
+                        dao.saveState(entity)
+                        existingStates[incoming.stateKey] = entity
+                        statesRestored++
+                    }
+                }
+            }
+
+            // Rebuild scoreboard_sessions_index as the deduplicated union of all saved sessions
+            val allSessionPairs = existingStates.values
+                .filter { it.stateKey.startsWith("scoreboard_session_") }
+                .mapNotNull { entity ->
+                    runCatching { json.decodeFromString<SavedScoreboardSession>(entity.payloadJson) }
+                        .getOrNull()
+                        ?.let { it.id to it.updatedAtMs }
+                }
+                .sortedByDescending { it.second }
+                .map { it.first }
+                .distinct()
+                .take(100)
+            if (allSessionPairs.isNotEmpty()) {
+                dao.saveState(
+                    SavedGameStateEntity(
+                        stateKey = KEY_SCOREBOARD_SESSION_INDEX,
+                        payloadJson = json.encodeToString(allSessionPairs),
+                    )
+                )
+            }
+
+            for (incomingCard in dto.cachedCards) {
+                val key = normalizeCardKey(incomingCard.nameKey.ifBlank { incomingCard.displayName })
+                if (key.isBlank()) continue
+                val localCard = existingCards[key]
+                val shouldWrite = localCard == null ||
+                    (incomingCard.cachedAt > localCard.cachedAt &&
+                        (incomingCard.rulingsJson != localCard.rulingsJson ||
+                            incomingCard.oracleText != localCard.oracleText))
+                if (shouldWrite) {
+                    dao.upsertCard(
+                        CachedMtgCardEntity(
+                            nameKey = key,
+                            displayName = incomingCard.displayName,
+                            manaCost = incomingCard.manaCost,
+                            typeLine = incomingCard.typeLine,
+                            oracleText = incomingCard.oracleText,
+                            powerToughness = incomingCard.powerToughness,
+                            rulingsJson = incomingCard.rulingsJson,
+                            cachedAt = incomingCard.cachedAt,
+                        )
+                    )
+                    cardsRestored++
+                }
+            }
+
+            GameTrackerBackupImportResult(
+                sessionsRestored = sessionsRestored,
+                statesRestored = statesRestored,
+                cardsRestored = cardsRestored,
+            )
         }
 
     private fun CachedMtgCardEntity.toDetail(): MtgCardDetail {
@@ -228,9 +396,21 @@ class GameRepository(
         @Volatile
         private var instance: GameRepository? = null
 
-        fun getInstance(dbProvider: () -> GameDatabase): GameRepository {
-            return instance ?: synchronized(this) {
-                instance ?: GameRepository(dbProvider()).also { instance = it }
+        fun peekInstance(): GameRepository? = instance
+
+        fun getInstance(
+            filesDir: File? = null,
+            dbProvider: () -> GameDatabase,
+        ): GameRepository {
+            val existing = instance
+            if (existing != null) {
+                existing.attachFilesDir(filesDir)
+                return existing
+            }
+            return synchronized(this) {
+                val created = instance ?: GameRepository(dbProvider(), filesDir).also { instance = it }
+                created.attachFilesDir(filesDir)
+                created
             }
         }
     }

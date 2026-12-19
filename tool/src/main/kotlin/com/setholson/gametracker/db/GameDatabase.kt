@@ -44,11 +44,17 @@ interface GameDao {
     @Query("SELECT * FROM cached_mtg_cards ORDER BY cachedAt DESC LIMIT 40")
     suspend fun getRecentCards(): List<CachedMtgCardEntity>
 
+    @Query("SELECT * FROM cached_mtg_cards ORDER BY cachedAt DESC")
+    suspend fun getAllCachedCards(): List<CachedMtgCardEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCard(card: CachedMtgCardEntity)
 
     @Query("SELECT payloadJson FROM saved_game_states WHERE stateKey = :key LIMIT 1")
     suspend fun getStateJson(key: String): String?
+
+    @Query("SELECT * FROM saved_game_states")
+    suspend fun getAllStates(): List<SavedGameStateEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveState(entity: SavedGameStateEntity)

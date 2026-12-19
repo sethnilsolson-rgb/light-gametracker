@@ -10,6 +10,8 @@ import com.setholson.gametracker.ui.formatClockMillis
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -363,5 +365,132 @@ class GameTrackerTest {
         com.setholson.gametracker.ui.WheelModeSession.set(true)
         assertTrue(com.setholson.gametracker.ui.WheelModeSession.isActive)
         com.setholson.gametracker.ui.WheelModeSession.set(false)
+    }
+
+    @Test
+    fun dashboardManifestExposesAutoSyncedBackupImportAndExportJobWithHeaderText() {
+        val manifest = GameTrackerEntryPoint.getToolManagerManifest()
+        assertEquals("Game Tracker", manifest.title)
+        assertEquals(3, manifest.roots.size)
+
+        val backupNode = manifest.roots[0] as com.thelightphone.toolmanager.ClientLeafNode
+        assertTrue(backupNode.canBeBackedUp)
+        val backupSpec = backupNode.spec as com.thelightphone.toolmanager.FileBrowserSpec
+        assertEquals("gametracker_backup", backupSpec.path)
+        assertTrue(backupSpec.headerText?.isNotBlank() == true)
+
+        val importNode = manifest.roots[1] as com.thelightphone.toolmanager.ClientLeafNode
+        assertFalse(importNode.canBeBackedUp)
+        val importSpec = importNode.spec as com.thelightphone.toolmanager.FileBrowserSpec
+        assertEquals("import", importSpec.path)
+        assertTrue(importSpec.headerText?.isNotBlank() == true)
+
+        val exportNode = manifest.roots[2] as com.thelightphone.toolmanager.ClientLeafNode
+        val exportSpec = exportNode.spec as com.thelightphone.toolmanager.JobSpec
+        assertEquals(GAMETRACKER_EXPORT_JOB_KEY, exportSpec.path)
+        assertTrue(exportSpec.headerText?.isNotBlank() == true)
+    }
+
+    @Test
+    fun backupJsonMarkdownZipRoundTripAndCloudMirrorChangeDetection() {
+        val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+        val session = com.setholson.gametracker.model.SavedScoreboardSession(
+            id = "catan_friday",
+            title = "Friday Catan",
+            gameName = "Catan (10 VP)",
+            createdAtMs = 1000L,
+            updatedAtMs = 5000L,
+            isFinished = false,
+            state = com.setholson.gametracker.model.ScoreboardState(
+                sessionId = "catan_friday",
+                gameName = "Catan (10 VP)",
+                players = listOf(
+                    com.setholson.gametracker.model.ScorePlayer(1, "Seth", 8),
+                    com.setholson.gametracker.model.ScorePlayer(2, "Luke", 7),
+                ),
+            ),
+            rolls = listOf(
+                com.setholson.gametracker.model.DiceRollRecord(1, 2000L, listOf(4, 3), 7, 2, 6, 1, "Seth"),
+            ),
+        )
+        val dto = com.setholson.gametracker.data.GameTrackerBackupDto(
+            exportedAtEpochMs = 9999L,
+            savedStates = listOf(
+                com.setholson.gametracker.data.SavedGameStateBackupDto(
+                    stateKey = "scoreboard_session_catan_friday",
+                    payloadJson = json.encodeToString(com.setholson.gametracker.model.SavedScoreboardSession.serializer(), session),
+                    updatedAt = 5000L,
+                ),
+            ),
+            cachedCards = listOf(
+                com.setholson.gametracker.data.CachedMtgCardBackupDto(
+                    nameKey = "sol ring",
+                    displayName = "Sol Ring",
+                    manaCost = "{1}",
+                    typeLine = "Artifact",
+                    oracleText = "{T}: Add {C}{C}.",
+                ),
+            ),
+        )
+
+        val encoded = com.setholson.gametracker.data.GameTrackerBackup.encodeBackupJson(dto)
+        val decoded = com.setholson.gametracker.data.GameTrackerBackup.decodeBackupJson(encoded)
+        assertNotNull(decoded)
+        val nonNullDecoded = requireNotNull(decoded)
+        assertEquals(1, nonNullDecoded.savedStates.size)
+        assertEquals("Sol Ring", nonNullDecoded.cachedCards.single().displayName)
+
+        val md = com.setholson.gametracker.data.GameTrackerBackup.formatSummaryMarkdown(dto)
+        assertTrue(md.contains("Friday Catan"))
+        assertTrue(md.contains("Seth: 8"))
+        assertTrue(md.contains("Sol Ring"))
+
+        val zipBytes = com.setholson.gametracker.data.GameTrackerBackup.exportZipBytes(dto)
+        assertTrue(zipBytes.isNotEmpty())
+        val entries = mutableSetOf<String>()
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                entries += entry.name
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue("README.txt" in entries)
+        assertTrue(com.setholson.gametracker.data.GameTrackerBackup.BACKUP_JSON_NAME in entries)
+        assertTrue(com.setholson.gametracker.data.GameTrackerBackup.BACKUP_MD_NAME in entries)
+
+        // Cloud Backup external mirror detection via internal SHA-256 meta file
+        val tmpDir = java.nio.file.Files.createTempDirectory("gametracker-backup-test").toFile()
+        try {
+            assertFalse(com.setholson.gametracker.data.GameTrackerBackup.hasExternalMirrorUpdate(tmpDir))
+            val mirrorFile = java.io.File(
+                com.setholson.gametracker.data.GameTrackerBackup.backupDir(tmpDir),
+                com.setholson.gametracker.data.GameTrackerBackup.BACKUP_JSON_NAME,
+            )
+            mirrorFile.writeText(encoded)
+            // No meta file yet -> simulates fresh install restored from LightOS Cloud Backup
+            assertTrue(com.setholson.gametracker.data.GameTrackerBackup.hasExternalMirrorUpdate(tmpDir))
+
+            // Writing matching digest clears external update flag
+            com.setholson.gametracker.data.GameTrackerBackup.mirrorMetaFile(tmpDir)
+                .writeText(com.setholson.gametracker.data.GameTrackerBackup.sha256Hex(mirrorFile.readBytes()))
+            assertFalse(com.setholson.gametracker.data.GameTrackerBackup.hasExternalMirrorUpdate(tmpDir))
+
+            // Editing mirror externally triggers auto-restore again
+            mirrorFile.writeText("$encoded\n")
+            assertTrue(com.setholson.gametracker.data.GameTrackerBackup.hasExternalMirrorUpdate(tmpDir))
+
+            // Stale export ZIP cleanup
+            val exportDir = java.io.File(
+                com.setholson.gametracker.data.GameTrackerBackup.sharedRoot(tmpDir),
+                GAMETRACKER_EXPORT_JOB_KEY,
+            ).apply { mkdirs() }
+            val oldZip = java.io.File(exportDir, "GameTracker-Backup-2026-01-01.zip").apply { writeBytes(zipBytes) }
+            assertTrue(oldZip.exists())
+            com.setholson.gametracker.data.GameTrackerBackup.cleanOldExportZips(tmpDir, GAMETRACKER_EXPORT_JOB_KEY)
+            assertFalse(oldZip.exists())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }
